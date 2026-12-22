@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
@@ -22,29 +23,73 @@ import (
 //   - Bound to 0.0.0.0:5353 (IPv4) or [::]:5353 (IPv6)
 //   - Joined to multicast group 224.0.0.251 (IPv4) or ff02::fb (IPv6)
 //
+// The socket is created via unix.Socket directly (not net.ListenPacket) so
+// that SO_REUSEPORT and SO_BINDTODEVICE can be set BEFORE bind(). On Linux,
+// SO_REUSEPORT must be set on both sockets before either binds — setting it
+// after bind has no effect and coexistence with avahi would fail with
+// EADDRINUSE.
+//
 // When ipv6 is true, an IPv6 socket is created; otherwise IPv4.
 func newSocket(iface string, ipv6 bool, logger *slog.Logger) (packetConn, error) {
-	var network, bindAddr, groupAddr string
-	if ipv6 {
-		network = "udp6"
-		bindAddr = "[::]:5353"
-		groupAddr = "ff02::fb"
-	} else {
-		network = "udp4"
-		bindAddr = "0.0.0.0:5353"
-		groupAddr = "224.0.0.251"
-	}
-
-	// Resolve the interface by name to get its index.
 	ifaceObj, err := net.InterfaceByName(iface)
 	if err != nil {
 		return nil, fmt.Errorf("interface %q: %w", iface, err)
 	}
 
-	// Create the UDP socket.
-	conn, err := net.ListenPacket(network, bindAddr)
+	var domain int
+	var bindIP, groupIP string
+	if ipv6 {
+		domain = unix.AF_INET6
+		bindIP = "::"
+		groupIP = "ff02::fb"
+	} else {
+		domain = unix.AF_INET
+		bindIP = "0.0.0.0"
+		groupIP = "224.0.0.251"
+	}
+
+	// Step 1: Create the raw socket.
+	fd, err := unix.Socket(domain, unix.SOCK_DGRAM, 0)
 	if err != nil {
-		return nil, fmt.Errorf("listen %s on %s: %w", network, bindAddr, err)
+		return nil, fmt.Errorf("socket: %w", err)
+	}
+
+	// Ensure the fd is closed on error paths below.
+	cleanup := func() { unix.Close(fd) }
+
+	// Step 2: Set socket options BEFORE bind.
+	// SO_REUSEPORT — allow coexistence with avahi/systemd-resolved on port 5353.
+	// Must be set before bind on Linux for it to take effect.
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("SO_REUSEPORT: %w", err)
+	}
+
+	// SO_BINDTODEVICE — bind socket to the specific interface.
+	if err := unix.SetsockoptString(fd, unix.SOL_SOCKET, unix.SO_BINDTODEVICE, iface); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("SO_BINDTODEVICE %q: %w", iface, err)
+	}
+
+	// Step 3: Bind to port 5353 on all addresses.
+	var sa unix.Sockaddr
+	if ipv6 {
+		sa = &unix.SockaddrInet6{Port: 5353}
+	} else {
+		sa = &unix.SockaddrInet4{Port: 5353}
+	}
+	if err := unix.Bind(fd, sa); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("bind %s:5353: %w", bindIP, err)
+	}
+
+	// Step 4: Convert the raw fd to a *net.UDPConn for use with golang.org/x/net.
+	file := os.NewFile(uintptr(fd), "mdns-socket")
+	conn, err := net.FilePacketConn(file)
+	file.Close() // net.FilePacketConn dups the fd; close our copy.
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("FilePacketConn: %w", err)
 	}
 
 	udpConn, ok := conn.(*net.UDPConn)
@@ -53,47 +98,14 @@ func newSocket(iface string, ipv6 bool, logger *slog.Logger) (packetConn, error)
 		return nil, fmt.Errorf("expected *net.UDPConn, got %T", conn)
 	}
 
-	// Get the raw file descriptor for setting socket options.
-	rawConn, err := udpConn.SyscallConn()
-	if err != nil {
-		udpConn.Close()
-		return nil, fmt.Errorf("syscall conn: %w", err)
-	}
-
-	var sockErr error
-	err = rawConn.Control(func(fd uintptr) {
-		// SO_BINDTODEVICE — bind socket to the specific interface.
-		// This ensures packets are only sent/received on this interface.
-		if err := unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, iface); err != nil {
-			sockErr = fmt.Errorf("SO_BINDTODEVICE %q: %w", iface, err)
-			return
-		}
-
-		// SO_REUSEPORT — allow coexistence with avahi/systemd-resolved
-		// on the same port 5353.
-		if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
-			sockErr = fmt.Errorf("SO_REUSEPORT: %w", err)
-			return
-		}
-	})
-	if err != nil {
-		udpConn.Close()
-		return nil, fmt.Errorf("socket control: %w", err)
-	}
-	if sockErr != nil {
-		udpConn.Close()
-		return nil, sockErr
-	}
-
+	// Step 5: Configure multicast options.
 	if ipv6 {
-		// IPv6-specific socket options.
-		if err := setupIPv6Socket(udpConn, ifaceObj, groupAddr); err != nil {
+		if err := setupIPv6Socket(udpConn, ifaceObj, groupIP); err != nil {
 			udpConn.Close()
 			return nil, err
 		}
 	} else {
-		// IPv4-specific socket options.
-		if err := setupIPv4Socket(udpConn, ifaceObj, groupAddr); err != nil {
+		if err := setupIPv4Socket(udpConn, ifaceObj, groupIP); err != nil {
 			udpConn.Close()
 			return nil, err
 		}
@@ -101,9 +113,9 @@ func newSocket(iface string, ipv6 bool, logger *slog.Logger) (packetConn, error)
 
 	logger.Debug("socket created",
 		"interface", iface,
-		"network", network,
-		"bind", bindAddr,
-		"group", groupAddr,
+		"ipv6", ipv6,
+		"bind", bindIP+":5353",
+		"group", groupIP,
 	)
 
 	return &udpPacketConn{conn: udpConn}, nil

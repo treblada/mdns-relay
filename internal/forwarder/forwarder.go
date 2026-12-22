@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/miekg/dns"
 
@@ -15,14 +16,15 @@ import (
 	"mdns-relay/internal/filter"
 )
 
-// Interface identifies which network interface a packet was received on.
-type Interface int
+// Side identifies which network interface a packet was received on.
+// Named "Side" to avoid collision with net.Interface.
+type Side int
 
 const (
-	// Service is the interface where mDNS services originate.
+	// Service is the side where mDNS services originate.
 	// Responses (QR=1) are received here and forwarded to Discovery.
-	Service Interface = iota
-	// Discovery is the interface where services should become discoverable.
+	Service Side = iota
+	// Discovery is the side where services should become discoverable.
 	// Queries (QR=0) are received here and forwarded to Service.
 	Discovery
 )
@@ -45,6 +47,12 @@ type packetConn interface {
 	Close() error
 }
 
+// socketPair bundles the IPv4 and IPv6 sockets for one interface.
+type socketPair struct {
+	v4 packetConn
+	v6 packetConn
+}
+
 // Forwarder forwards mDNS packets between a service interface and a
 // discovery interface, applying address filtering per SPEC.md §5.
 //
@@ -54,10 +62,8 @@ type Forwarder struct {
 	cfg       *config.Config
 	filterCfg filter.Config
 
-	serviceV4   packetConn
-	serviceV6   packetConn
-	discoveryV4 packetConn
-	discoveryV6 packetConn
+	service   socketPair
+	discovery socketPair
 
 	logger *slog.Logger
 }
@@ -106,27 +112,26 @@ func New(cfg *config.Config, logger *slog.Logger) (*Forwarder, error) {
 	}
 
 	return &Forwarder{
-		cfg:         cfg,
-		filterCfg:   filterConfigFromConfig(cfg),
-		serviceV4:   svcV4,
-		serviceV6:   svcV6,
-		discoveryV4: discV4,
-		discoveryV6: discV6,
-		logger:      logger,
+		cfg:       cfg,
+		filterCfg: filterConfigFromConfig(cfg),
+		service:   socketPair{v4: svcV4, v6: svcV6},
+		discovery: socketPair{v4: discV4, v6: discV6},
+		logger:    logger,
 	}, nil
 }
 
 // newWithConns creates a Forwarder with the given packet connections.
 // Used by tests to inject mock connections instead of real sockets.
-func newWithConns(cfg *config.Config, svcV4, svcV6, discV4, discV6 packetConn) *Forwarder {
+func newWithConns(cfg *config.Config, svcV4, svcV6, discV4, discV6 packetConn, logger *slog.Logger) *Forwarder {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &Forwarder{
-		cfg:         cfg,
-		filterCfg:   filterConfigFromConfig(cfg),
-		serviceV4:   svcV4,
-		serviceV6:   svcV6,
-		discoveryV4: discV4,
-		discoveryV6: discV6,
-		logger:      slog.Default(),
+		cfg:       cfg,
+		filterCfg: filterConfigFromConfig(cfg),
+		service:   socketPair{v4: svcV4, v6: svcV6},
+		discovery: socketPair{v4: discV4, v6: discV6},
+		logger:    logger,
 	}
 }
 
@@ -134,17 +139,18 @@ func newWithConns(cfg *config.Config, svcV4, svcV6, discV4, discV6 packetConn) *
 // rules per SPEC.md §4.2, and filters addresses per SPEC.md §5.
 //
 // It returns the serialized output packet (nil if dropped), the destination
-// interface (only meaningful when action is Forward), and the action to take.
+// side (only meaningful when action is Forward), and the action to take.
 //
-// Malformed packets are dropped silently per SPEC.md §7.3.
-func processPacket(data []byte, srcInterface Interface, cfg *config.Config) (out []byte, dst Interface, action Action) {
+// Malformed packets are dropped per SPEC.md §7.3.
+func processPacket(data []byte, srcSide Side, filterCfg filter.Config, logger *slog.Logger) (out []byte, dst Side, action Action) {
 	if len(data) == 0 {
 		return nil, 0, Drop
 	}
 
 	msg := new(dns.Msg)
 	if err := msg.Unpack(data); err != nil {
-		// Malformed packet — drop silently per SPEC.md §7.3
+		// Malformed packet — drop and log at debug level per SPEC.md §7.3
+		logger.Debug("malformed packet dropped", "side", srcSide, "error", err)
 		return nil, 0, Drop
 	}
 
@@ -152,21 +158,19 @@ func processPacket(data []byte, srcInterface Interface, cfg *config.Config) (out
 
 	// Apply forwarding rules per SPEC.md §4.2 packet flow table:
 	//
-	// | Interface | QR=0 (Query)           | QR=1 (Response)          |
-	// |-----------|------------------------|--------------------------|
-	// | Service   | Drop                   | Filter → forward to Disc |
-	// | Discovery | Filter → forward to Svc| Drop                     |
+	// | Side      | QR=0 (Query)            | QR=1 (Response)           |
+	// |-----------|-------------------------|---------------------------|
+	// | Service   | Drop                    | Filter → forward to Disc  |
+	// | Discovery | Filter → forward to Svc | Drop                      |
 	//
-	switch srcInterface {
+	switch srcSide {
 	case Service:
 		if pktType != classifier.Response {
-			// Queries on the service interface are dropped.
 			return nil, 0, Drop
 		}
 		dst = Discovery
 	case Discovery:
 		if pktType != classifier.Query {
-			// Responses on the discovery interface are dropped.
 			return nil, 0, Drop
 		}
 		dst = Service
@@ -175,7 +179,7 @@ func processPacket(data []byte, srcInterface Interface, cfg *config.Config) (out
 	}
 
 	// Apply address filtering per SPEC.md §5.
-	filtered, shouldDrop := filter.Filter(msg, filterConfigFromConfig(cfg))
+	filtered, shouldDrop := filter.Filter(msg, filterCfg)
 	if shouldDrop {
 		// All records filtered out — drop per SPEC.md §7.4
 		return nil, 0, Drop
@@ -183,15 +187,15 @@ func processPacket(data []byte, srcInterface Interface, cfg *config.Config) (out
 
 	out, err := filtered.Pack()
 	if err != nil {
-		// Serialization failure — drop silently
+		logger.Debug("packet serialization failed", "side", srcSide, "error", err)
 		return nil, 0, Drop
 	}
 
 	return out, dst, Forward
 }
 
-// multicastAddr returns the destination address for sending forwarded packets
-// on the given interface. IPv4 uses 224.0.0.251:5353, IPv6 uses [ff02::fb]:5353.
+// multicastAddr returns the destination address for sending forwarded packets.
+// IPv4 uses 224.0.0.251:5353, IPv6 uses [ff02::fb]:5353.
 func multicastAddr(ipv6 bool) *net.UDPAddr {
 	if ipv6 {
 		return &net.UDPAddr{IP: net.ParseIP("ff02::fb"), Port: 5353}
@@ -199,66 +203,58 @@ func multicastAddr(ipv6 bool) *net.UDPAddr {
 	return &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: 5353}
 }
 
+// readerConfig holds the configuration for a single socket reader goroutine.
+type readerConfig struct {
+	conn     packetConn
+	srcSide  Side
+	ipv6     bool
+	dstPair  socketPair
+	name     string
+}
+
 // Run starts the main receive loop. It reads packets from all four sockets,
 // processes each one, and forwards or drops according to the rules in
 // SPEC.md §4.2.
 //
-// The loop runs until the context is cancelled or a fatal error occurs.
-// Interface-down errors are logged and the loop continues per SPEC.md §9.5.
+// The loop runs until the context is cancelled. On cancellation, all sockets
+// are closed to unblock any pending ReadFrom calls, then Run returns.
+// Interface-down errors are logged with backoff and the loop continues
+// per SPEC.md §9.5.
 func (f *Forwarder) Run(ctx context.Context) error {
-	var wg sync.WaitGroup
-	errCh := make(chan error, 4)
-
-	// Launch a reader goroutine for each socket.
-	readers := []struct {
-		conn      packetConn
-		srcIface  Interface
-		dstV4     packetConn
-		dstV6     packetConn
-		name      string
-	}{
-		{f.serviceV4, Service, f.discoveryV4, f.discoveryV6, "service-ipv4"},
-		{f.serviceV6, Service, f.discoveryV4, f.discoveryV6, "service-ipv6"},
-		{f.discoveryV4, Discovery, f.serviceV4, f.serviceV6, "discovery-ipv4"},
-		{f.discoveryV6, Discovery, f.serviceV4, f.serviceV6, "discovery-ipv6"},
+	readers := []readerConfig{
+		{f.service.v4, Service, false, f.discovery, "service-ipv4"},
+		{f.service.v6, Service, true, f.discovery, "service-ipv6"},
+		{f.discovery.v4, Discovery, false, f.service, "discovery-ipv4"},
+		{f.discovery.v6, Discovery, true, f.service, "discovery-ipv6"},
 	}
 
+	var wg sync.WaitGroup
 	for _, r := range readers {
 		wg.Add(1)
-		go func(r struct {
-			conn     packetConn
-			srcIface Interface
-			dstV4    packetConn
-			dstV6    packetConn
-			name     string
-		}) {
+		go func(r readerConfig) {
 			defer wg.Done()
-			f.readLoop(ctx, r.conn, r.srcIface, r.dstV4, r.dstV6, r.name, errCh)
+			f.readLoop(ctx, r)
 		}(r)
 	}
 
-	// Wait for context cancellation or a fatal error.
-	select {
-	case <-ctx.Done():
-		wg.Wait()
-		return ctx.Err()
-	case err := <-errCh:
-		wg.Wait()
-		return err
-	}
+	// When the context is cancelled, close all sockets to unblock ReadFrom.
+	go func() {
+		<-ctx.Done()
+		f.Close()
+	}()
+
+	wg.Wait()
+	return ctx.Err()
 }
 
 // readLoop reads packets from a single socket and processes them until the
-// context is cancelled or a fatal error occurs.
-func (f *Forwarder) readLoop(
-	ctx context.Context,
-	conn packetConn,
-	srcIface Interface,
-	dstV4, dstV6 packetConn,
-	name string,
-	errCh chan<- error,
-) {
+// context is cancelled or the socket is closed.
+func (f *Forwarder) readLoop(ctx context.Context, r readerConfig) {
 	buf := make([]byte, 9000) // mDNS messages can be up to 9000 bytes
+
+	var consecutiveErrors int
+	const maxConsecutiveErrors = 5
+	const errorBackoff = 100 * time.Millisecond
 
 	for {
 		select {
@@ -267,60 +263,78 @@ func (f *Forwarder) readLoop(
 		default:
 		}
 
-		n, _, err := conn.ReadFrom(buf)
+		n, srcAddr, err := r.conn.ReadFrom(buf)
 		if err != nil {
-			// Check if this is a temporary error (e.g. would-block from mock)
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Temporary() {
-				continue
+			// Socket closed (during shutdown) — exit cleanly.
+			if errors.Is(err, net.ErrClosed) {
+				return
 			}
-			// Check for context cancellation
+
+			// Check for context cancellation.
 			select {
 			case <-ctx.Done():
 				return
 			default:
 			}
-			// Interface down or other error — log and continue per SPEC.md §9.5
-			f.logger.Error("read error", "socket", name, "error", err)
+
+			// Temporary error (e.g. would-block from mock) — retry immediately.
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Temporary() {
+				continue
+			}
+
+			// Persistent error (e.g. interface down) — log with backoff
+			// per SPEC.md §9.5, then continue running.
+			consecutiveErrors++
+			f.logger.Error("read error", "socket", r.name, "error", err, "consecutive", consecutiveErrors)
+			if consecutiveErrors >= maxConsecutiveErrors {
+				time.Sleep(errorBackoff * time.Duration(consecutiveErrors))
+			}
 			continue
 		}
+
+		// Reset error counter on successful read.
+		consecutiveErrors = 0
 
 		if n == 0 {
 			continue
 		}
 
-		data := make([]byte, n)
-		copy(data, buf[:n])
+		// SPEC.md §9.4: Legacy unicast queries from ephemeral source ports
+		// are ignored. Only multicast traffic (source port 5353) is processed.
+		if udpAddr, ok := srcAddr.(*net.UDPAddr); ok {
+			if udpAddr.Port != 5353 {
+				continue
+			}
+		}
 
-		out, dst, action := processPacket(data, srcIface, f.cfg)
+		out, dst, action := processPacket(buf[:n], r.srcSide, f.filterCfg, f.logger)
 		if action == Drop {
 			if f.cfg.Logging.LogPackets {
-				f.logger.Debug("packet dropped", "socket", name, "src_interface", srcIface)
+				f.logger.Debug("packet dropped", "socket", r.name, "src_side", r.srcSide)
 			}
 			continue
 		}
 
-		// Determine which destination socket to use based on the source socket.
-		// IPv4 packets go to the IPv4 socket on the destination interface,
-		// IPv6 packets go to the IPv6 socket.
+		// Select the destination socket matching the address family.
 		var dstConn packetConn
-		var dstAddr *net.UDPAddr
-		if name == "service-ipv4" || name == "discovery-ipv4" {
-			dstConn = dstV4
-			dstAddr = multicastAddr(false)
+		if r.ipv6 {
+			dstConn = r.dstPair.v6
 		} else {
-			dstConn = dstV6
-			dstAddr = multicastAddr(true)
+			dstConn = r.dstPair.v4
 		}
 
-		if _, err := dstConn.WriteTo(out, dstAddr); err != nil {
-			// Send error — log and continue per SPEC.md §9.5
-			f.logger.Error("write error", "socket", name, "dst_interface", dst, "error", err)
+		if _, err := dstConn.WriteTo(out, multicastAddr(r.ipv6)); err != nil {
+			// Send error — log and continue per SPEC.md §9.5.
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			f.logger.Error("write error", "socket", r.name, "dst_side", dst, "error", err)
 			continue
 		}
 
 		if f.cfg.Logging.LogPackets {
-			f.logger.Debug("packet forwarded", "socket", name, "src_interface", srcIface, "dst_interface", dst)
+			f.logger.Debug("packet forwarded", "socket", r.name, "src_side", r.srcSide, "dst_side", dst)
 		}
 	}
 }
@@ -329,7 +343,7 @@ func (f *Forwarder) readLoop(
 func (f *Forwarder) Close() error {
 	var errs []error
 
-	for _, conn := range []packetConn{f.serviceV4, f.serviceV6, f.discoveryV4, f.discoveryV6} {
+	for _, conn := range []packetConn{f.service.v4, f.service.v6, f.discovery.v4, f.discovery.v6} {
 		if conn != nil {
 			if err := conn.Close(); err != nil {
 				errs = append(errs, err)

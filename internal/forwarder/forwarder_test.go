@@ -2,6 +2,7 @@ package forwarder
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"testing"
 	"time"
@@ -41,6 +42,9 @@ func (m *mockPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	if m.readErr != nil {
 		return 0, nil, m.readErr
 	}
+	if m.closed {
+		return 0, nil, net.ErrClosed
+	}
 	select {
 	case r := <-m.readCh:
 		if r.err != nil {
@@ -49,7 +53,8 @@ func (m *mockPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		n := copy(p, r.data)
 		return n, r.addr, nil
 	default:
-		// Block briefly to simulate real socket behavior
+		// Block briefly to simulate real socket behavior.
+		// Return a temporary error so the read loop retries.
 		time.Sleep(1 * time.Millisecond)
 		return 0, nil, &net.OpError{Op: "read", Err: errWouldBlock}
 	}
@@ -58,6 +63,9 @@ func (m *mockPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 func (m *mockPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if m.writeErr != nil {
 		return 0, m.writeErr
+	}
+	if m.closed {
+		return 0, net.ErrClosed
 	}
 	cp := make([]byte, len(p))
 	copy(cp, p)
@@ -71,8 +79,20 @@ func (m *mockPacketConn) Close() error {
 	return nil
 }
 
+// feed sends a packet with source port 5353 (standard mDNS).
 func (m *mockPacketConn) feed(data []byte) {
-	m.readCh <- readResult{data: data, addr: &net.UDPAddr{IP: net.ParseIP("192.168.1.1"), Port: 5353}}
+	m.readCh <- readResult{
+		data: data,
+		addr: &net.UDPAddr{IP: net.ParseIP("192.168.1.1"), Port: 5353},
+	}
+}
+
+// feedWithPort sends a packet with a specific source port.
+func (m *mockPacketConn) feedWithPort(data []byte, port int) {
+	m.readCh <- readResult{
+		data: data,
+		addr: &net.UDPAddr{IP: net.ParseIP("192.168.1.1"), Port: port},
+	}
 }
 
 // errWouldBlock is returned by mock when no data is available.
@@ -148,9 +168,23 @@ func defaultTestConfig() *config.Config {
 	}
 }
 
+// testLogger returns a logger that discards output during tests.
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(&discardWriter{}, nil))
+}
+
+type discardWriter struct{}
+
+func (d *discardWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+// defaultFilterCfg returns the filter.Config derived from defaultTestConfig.
+func defaultFilterCfg() filter.Config {
+	return filterConfigFromConfig(defaultTestConfig())
+}
+
 // --- Tests for processPacket: forwarding decision matrix (SPEC.md §4.2) ---
 
-// SPEC.md §4.2: Service interface, QR=1 (Response) → Filter → forward to Discovery
+// SPEC.md §4.2: Service side, QR=1 (Response) → Filter → forward to Discovery
 func TestProcessPacket_ServiceResponse_ForwardedToDiscovery(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.Response = true
@@ -165,7 +199,7 @@ func TestProcessPacket_ServiceResponse_ForwardedToDiscovery(t *testing.T) {
 	}
 
 	data := packMsg(t, msg)
-	out, dst, action := processPacket(data, Service, defaultTestConfig())
+	out, dst, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
 
 	if action != Forward {
 		t.Errorf("action = %v, want Forward", action)
@@ -178,28 +212,26 @@ func TestProcessPacket_ServiceResponse_ForwardedToDiscovery(t *testing.T) {
 	}
 }
 
-// SPEC.md §4.2: Service interface, QR=0 (Query) → DROP
+// SPEC.md §4.2: Service side, QR=0 (Query) → DROP
 func TestProcessPacket_ServiceQuery_Dropped(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.SetQuestion("_http._tcp.local.", dns.TypePTR)
-	// msg.Response = false (QR=0)
 
 	data := packMsg(t, msg)
-	_, _, action := processPacket(data, Service, defaultTestConfig())
+	_, _, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
 
 	if action != Drop {
-		t.Errorf("action = %v, want Drop for query on service interface", action)
+		t.Errorf("action = %v, want Drop for query on service side", action)
 	}
 }
 
-// SPEC.md §4.2: Discovery interface, QR=0 (Query) → Filter → forward to Service
+// SPEC.md §4.2: Discovery side, QR=0 (Query) → Filter → forward to Service
 func TestProcessPacket_DiscoveryQuery_ForwardedToService(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.SetQuestion("_http._tcp.local.", dns.TypePTR)
-	// msg.Response = false (QR=0)
 
 	data := packMsg(t, msg)
-	out, dst, action := processPacket(data, Discovery, defaultTestConfig())
+	out, dst, action := processPacket(data, Discovery, defaultFilterCfg(), testLogger())
 
 	if action != Forward {
 		t.Errorf("action = %v, want Forward", action)
@@ -212,7 +244,7 @@ func TestProcessPacket_DiscoveryQuery_ForwardedToService(t *testing.T) {
 	}
 }
 
-// SPEC.md §4.2: Discovery interface, QR=1 (Response) → DROP
+// SPEC.md §4.2: Discovery side, QR=1 (Response) → DROP
 func TestProcessPacket_DiscoveryResponse_Dropped(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.Response = true
@@ -221,14 +253,14 @@ func TestProcessPacket_DiscoveryResponse_Dropped(t *testing.T) {
 	}
 
 	data := packMsg(t, msg)
-	_, _, action := processPacket(data, Discovery, defaultTestConfig())
+	_, _, action := processPacket(data, Discovery, defaultFilterCfg(), testLogger())
 
 	if action != Drop {
-		t.Errorf("action = %v, want Drop for response on discovery interface", action)
+		t.Errorf("action = %v, want Drop for response on discovery side", action)
 	}
 }
 
-// SPEC.md §4.2 + §5.2: Response on service interface with only link-local
+// SPEC.md §4.2 + §5.2: Response on service side with only link-local
 // addresses → all records filtered → DROP (empty packet after filtering).
 func TestProcessPacket_ServiceResponse_AllLinkLocal_Dropped(t *testing.T) {
 	msg := new(dns.Msg)
@@ -244,14 +276,14 @@ func TestProcessPacket_ServiceResponse_AllLinkLocal_Dropped(t *testing.T) {
 	}
 
 	data := packMsg(t, msg)
-	_, _, action := processPacket(data, Service, defaultTestConfig())
+	_, _, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
 
 	if action != Drop {
 		t.Errorf("action = %v, want Drop when all addresses are link-local", action)
 	}
 }
 
-// SPEC.md §4.2 + §5.2: Response on service interface with mixed addresses →
+// SPEC.md §4.2 + §5.2: Response on service side with mixed addresses →
 // link-local filtered, global survives → forward with filtered payload.
 func TestProcessPacket_ServiceResponse_MixedAddresses_ForwardedFiltered(t *testing.T) {
 	msg := new(dns.Msg)
@@ -267,7 +299,7 @@ func TestProcessPacket_ServiceResponse_MixedAddresses_ForwardedFiltered(t *testi
 	}
 
 	data := packMsg(t, msg)
-	out, dst, action := processPacket(data, Service, defaultTestConfig())
+	out, dst, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
 
 	if action != Forward {
 		t.Fatalf("action = %v, want Forward", action)
@@ -288,19 +320,18 @@ func TestProcessPacket_ServiceResponse_MixedAddresses_ForwardedFiltered(t *testi
 	}
 }
 
-// SPEC.md §9.1: Query with known-answer records on discovery interface.
+// SPEC.md §9.1: Query with known-answer records on discovery side.
 // Known-answer AAAA with link-local address is filtered before forwarding.
 func TestProcessPacket_DiscoveryQuery_KnownAnswerFiltered(t *testing.T) {
 	msg := new(dns.Msg)
 	msg.SetQuestion("_http._tcp.local.", dns.TypePTR)
-	// QR=0 — this is a query
 	msg.Answer = []dns.RR{
 		makeAAAA("myhost.local.", "fe80::1234"), // link-local known-answer — filtered
 		makeA("myhost.local.", "192.168.1.50"),  // global known-answer — survives
 	}
 
 	data := packMsg(t, msg)
-	out, dst, action := processPacket(data, Discovery, defaultTestConfig())
+	out, dst, action := processPacket(data, Discovery, defaultFilterCfg(), testLogger())
 
 	if action != Forward {
 		t.Fatalf("action = %v, want Forward", action)
@@ -309,7 +340,6 @@ func TestProcessPacket_DiscoveryQuery_KnownAnswerFiltered(t *testing.T) {
 		t.Errorf("dst = %v, want Service", dst)
 	}
 
-	// Verify the forwarded packet has the link-local AAAA filtered
 	filtered := new(dns.Msg)
 	if err := filtered.Unpack(out); err != nil {
 		t.Fatalf("unpack forwarded packet: %v", err)
@@ -321,12 +351,11 @@ func TestProcessPacket_DiscoveryQuery_KnownAnswerFiltered(t *testing.T) {
 	}
 }
 
-// SPEC.md §7.3: Malformed packets are dropped silently without crashing.
+// SPEC.md §7.3: Malformed packets are dropped without crashing.
 func TestProcessPacket_MalformedPacket_Dropped(t *testing.T) {
-	// Garbage bytes that don't parse as a DNS message
 	data := []byte{0x00, 0x01, 0x02, 0x03, 0xFF, 0xFE, 0xFD, 0xFC}
 
-	_, _, action := processPacket(data, Service, defaultTestConfig())
+	_, _, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
 
 	if action != Drop {
 		t.Errorf("action = %v, want Drop for malformed packet", action)
@@ -335,7 +364,7 @@ func TestProcessPacket_MalformedPacket_Dropped(t *testing.T) {
 
 // SPEC.md §7.3: Empty packet is dropped.
 func TestProcessPacket_EmptyPacket_Dropped(t *testing.T) {
-	_, _, action := processPacket([]byte{}, Service, defaultTestConfig())
+	_, _, action := processPacket([]byte{}, Service, defaultFilterCfg(), testLogger())
 
 	if action != Drop {
 		t.Errorf("action = %v, want Drop for empty packet", action)
@@ -343,10 +372,10 @@ func TestProcessPacket_EmptyPacket_Dropped(t *testing.T) {
 }
 
 // SPEC.md §9.3: Combined query/response (QR=1 with QDCOUNT>0) on service
-// interface is classified as Response and forwarded.
+// side is classified as Response and forwarded.
 func TestProcessPacket_CombinedQueryResponse_ServiceForwarded(t *testing.T) {
 	msg := new(dns.Msg)
-	msg.Response = true // QR=1
+	msg.Response = true
 	msg.Question = []dns.Question{
 		{Name: "_http._tcp.local.", Qtype: dns.TypePTR, Qclass: dns.ClassINET},
 	}
@@ -355,7 +384,7 @@ func TestProcessPacket_CombinedQueryResponse_ServiceForwarded(t *testing.T) {
 	}
 
 	data := packMsg(t, msg)
-	_, dst, action := processPacket(data, Service, defaultTestConfig())
+	_, dst, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
 
 	if action != Forward {
 		t.Errorf("action = %v, want Forward (QR=1 takes precedence)", action)
@@ -366,10 +395,10 @@ func TestProcessPacket_CombinedQueryResponse_ServiceForwarded(t *testing.T) {
 }
 
 // SPEC.md §9.3: Combined query/response (QR=1 with QDCOUNT>0) on discovery
-// interface is classified as Response and dropped.
+// side is classified as Response and dropped.
 func TestProcessPacket_CombinedQueryResponse_DiscoveryDropped(t *testing.T) {
 	msg := new(dns.Msg)
-	msg.Response = true // QR=1
+	msg.Response = true
 	msg.Question = []dns.Question{
 		{Name: "_http._tcp.local.", Qtype: dns.TypePTR, Qclass: dns.ClassINET},
 	}
@@ -378,7 +407,7 @@ func TestProcessPacket_CombinedQueryResponse_DiscoveryDropped(t *testing.T) {
 	}
 
 	data := packMsg(t, msg)
-	_, _, action := processPacket(data, Discovery, defaultTestConfig())
+	_, _, action := processPacket(data, Discovery, defaultFilterCfg(), testLogger())
 
 	if action != Drop {
 		t.Errorf("action = %v, want Drop (QR=1 on discovery)", action)
@@ -394,9 +423,8 @@ func TestRun_ForwardsServiceResponseToDiscovery(t *testing.T) {
 	discV4 := newMockPacketConn()
 	discV6 := newMockPacketConn()
 
-	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6)
+	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6, testLogger())
 
-	// Build a response packet
 	msg := new(dns.Msg)
 	msg.Response = true
 	msg.Answer = []dns.RR{
@@ -404,54 +432,45 @@ func TestRun_ForwardsServiceResponseToDiscovery(t *testing.T) {
 	}
 	data := packMsg(t, msg)
 
-	// Feed it to the service IPv4 socket
 	svcV4.feed(data)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
 	go f.Run(ctx)
-
-	// Give it time to process
 	time.Sleep(100 * time.Millisecond)
 
-	// The packet should have been forwarded to discovery IPv4
 	if len(discV4.written) == 0 {
 		t.Error("expected packet to be written to discovery IPv4 socket")
 	}
 }
 
-// Run should drop queries received on the service interface.
+// Run should drop queries received on the service side.
 func TestRun_DropsServiceQuery(t *testing.T) {
 	svcV4 := newMockPacketConn()
 	svcV6 := newMockPacketConn()
 	discV4 := newMockPacketConn()
 	discV6 := newMockPacketConn()
 
-	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6)
+	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6, testLogger())
 
-	// Build a query packet
 	msg := new(dns.Msg)
 	msg.SetQuestion("_http._tcp.local.", dns.TypePTR)
 	data := packMsg(t, msg)
 
-	// Feed it to the service IPv4 socket
 	svcV4.feed(data)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
 	go f.Run(ctx)
-
-	// Give it time to process
 	time.Sleep(100 * time.Millisecond)
 
-	// Nothing should have been written anywhere
 	if len(discV4.written) > 0 || len(discV6.written) > 0 {
-		t.Error("query on service interface should be dropped, not forwarded")
+		t.Error("query on service side should be dropped, not forwarded")
 	}
 	if len(svcV4.written) > 0 || len(svcV6.written) > 0 {
-		t.Error("query on service interface should be dropped, not forwarded back")
+		t.Error("query on service side should be dropped, not forwarded back")
 	}
 }
 
@@ -462,40 +481,34 @@ func TestRun_ForwardsDiscoveryQueryToService(t *testing.T) {
 	discV4 := newMockPacketConn()
 	discV6 := newMockPacketConn()
 
-	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6)
+	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6, testLogger())
 
-	// Build a query packet
 	msg := new(dns.Msg)
 	msg.SetQuestion("_http._tcp.local.", dns.TypePTR)
 	data := packMsg(t, msg)
 
-	// Feed it to the discovery IPv4 socket
 	discV4.feed(data)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
 	go f.Run(ctx)
-
-	// Give it time to process
 	time.Sleep(100 * time.Millisecond)
 
-	// The packet should have been forwarded to service IPv4
 	if len(svcV4.written) == 0 {
 		t.Error("expected query to be written to service IPv4 socket")
 	}
 }
 
-// Run should drop responses received on the discovery interface.
+// Run should drop responses received on the discovery side.
 func TestRun_DropsDiscoveryResponse(t *testing.T) {
 	svcV4 := newMockPacketConn()
 	svcV6 := newMockPacketConn()
 	discV4 := newMockPacketConn()
 	discV6 := newMockPacketConn()
 
-	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6)
+	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6, testLogger())
 
-	// Build a response packet
 	msg := new(dns.Msg)
 	msg.Response = true
 	msg.Answer = []dns.RR{
@@ -503,20 +516,16 @@ func TestRun_DropsDiscoveryResponse(t *testing.T) {
 	}
 	data := packMsg(t, msg)
 
-	// Feed it to the discovery IPv4 socket
 	discV4.feed(data)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
 	go f.Run(ctx)
-
-	// Give it time to process
 	time.Sleep(100 * time.Millisecond)
 
-	// Nothing should have been written to service sockets
 	if len(svcV4.written) > 0 || len(svcV6.written) > 0 {
-		t.Error("response on discovery interface should be dropped, not forwarded")
+		t.Error("response on discovery side should be dropped, not forwarded")
 	}
 }
 
@@ -527,34 +536,30 @@ func TestRun_MalformedPacket_DoesNotCrash(t *testing.T) {
 	discV4 := newMockPacketConn()
 	discV6 := newMockPacketConn()
 
-	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6)
+	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6, testLogger())
 
-	// Feed garbage data
 	svcV4.feed([]byte{0xDE, 0xAD, 0xBE, 0xEF})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 
-	// Should not panic
 	go f.Run(ctx)
-
-	// Give it time to process
 	time.Sleep(100 * time.Millisecond)
 
-	// Nothing should have been forwarded
 	if len(discV4.written) > 0 || len(discV6.written) > 0 {
 		t.Error("malformed packet should be dropped, not forwarded")
 	}
 }
 
-// Run should exit when context is cancelled.
+// Run should exit when context is cancelled. With the fix, Run closes
+// sockets on ctx.Done(), which unblocks ReadFrom and allows wg.Wait() to return.
 func TestRun_ContextCancellation(t *testing.T) {
 	svcV4 := newMockPacketConn()
 	svcV6 := newMockPacketConn()
 	discV4 := newMockPacketConn()
 	discV6 := newMockPacketConn()
 
-	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6)
+	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6, testLogger())
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -563,11 +568,12 @@ func TestRun_ContextCancellation(t *testing.T) {
 		done <- f.Run(ctx)
 	}()
 
-	// Cancel after a brief moment
+	// Cancel after a brief moment.
 	time.Sleep(50 * time.Millisecond)
 	cancel()
 
-	// Run should return within a reasonable time
+	// Run should return within a reasonable time.
+	// The fix ensures sockets are closed on ctx.Done(), unblocking ReadFrom.
 	select {
 	case err := <-done:
 		if err != nil && err != context.Canceled {
@@ -575,6 +581,36 @@ func TestRun_ContextCancellation(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Error("Run did not exit after context cancellation")
+	}
+}
+
+// SPEC.md §9.4: Legacy unicast queries from ephemeral source ports are ignored.
+func TestRun_LegacyUnicastQuery_IgnoredBySourcePort(t *testing.T) {
+	svcV4 := newMockPacketConn()
+	svcV6 := newMockPacketConn()
+	discV4 := newMockPacketConn()
+	discV6 := newMockPacketConn()
+
+	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6, testLogger())
+
+	// Build a query packet
+	msg := new(dns.Msg)
+	msg.SetQuestion("_http._tcp.local.", dns.TypePTR)
+	data := packMsg(t, msg)
+
+	// Feed it from an ephemeral source port (not 5353) on discovery side.
+	// This simulates a legacy unicast query per RFC 6762 §6.7.
+	discV4.feedWithPort(data, 12345)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	go f.Run(ctx)
+	time.Sleep(100 * time.Millisecond)
+
+	// Nothing should have been forwarded — legacy unicast is ignored.
+	if len(svcV4.written) > 0 || len(svcV6.written) > 0 {
+		t.Error("legacy unicast query (ephemeral source port) should be ignored per SPEC.md §9.4")
 	}
 }
 
@@ -587,7 +623,7 @@ func TestClose_ClosesAllSockets(t *testing.T) {
 	discV4 := newMockPacketConn()
 	discV6 := newMockPacketConn()
 
-	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6)
+	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6, testLogger())
 
 	if err := f.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
@@ -609,20 +645,16 @@ func TestClose_ClosesAllSockets(t *testing.T) {
 
 // --- Verify classifier integration ---
 
-// Ensure processPacket correctly uses the classifier for QR bit detection.
 func TestProcessPacket_UsesClassifier(t *testing.T) {
-	// Query (QR=0)
 	queryMsg := new(dns.Msg)
 	queryMsg.SetQuestion("_http._tcp.local.", dns.TypePTR)
 	queryData := packMsg(t, queryMsg)
 
-	// Response (QR=1)
 	respMsg := new(dns.Msg)
 	respMsg.Response = true
 	respMsg.Answer = []dns.RR{makeA("myhost.local.", "192.168.1.50")}
 	respData := packMsg(t, respMsg)
 
-	// Verify classification matches classifier package behavior
 	parsedQuery := new(dns.Msg)
 	parsedQuery.Unpack(queryData)
 	if classifier.Classify(parsedQuery) != classifier.Query {
@@ -635,26 +667,29 @@ func TestProcessPacket_UsesClassifier(t *testing.T) {
 		t.Fatal("test setup error: response not classified as Response")
 	}
 
+	fc := defaultFilterCfg()
+	logger := testLogger()
+
 	// Query on service → drop
-	_, _, action := processPacket(queryData, Service, defaultTestConfig())
+	_, _, action := processPacket(queryData, Service, fc, logger)
 	if action != Drop {
 		t.Error("query on service should be dropped")
 	}
 
 	// Response on service → forward
-	_, _, action = processPacket(respData, Service, defaultTestConfig())
+	_, _, action = processPacket(respData, Service, fc, logger)
 	if action != Forward {
 		t.Error("response on service should be forwarded")
 	}
 
 	// Query on discovery → forward
-	_, _, action = processPacket(queryData, Discovery, defaultTestConfig())
+	_, _, action = processPacket(queryData, Discovery, fc, logger)
 	if action != Forward {
 		t.Error("query on discovery should be forwarded")
 	}
 
 	// Response on discovery → drop
-	_, _, action = processPacket(respData, Discovery, defaultTestConfig())
+	_, _, action = processPacket(respData, Discovery, fc, logger)
 	if action != Drop {
 		t.Error("response on discovery should be dropped")
 	}
@@ -662,7 +697,6 @@ func TestProcessPacket_UsesClassifier(t *testing.T) {
 
 // Ensure processPacket correctly uses the filter package.
 func TestProcessPacket_UsesFilter(t *testing.T) {
-	// Response with only link-local addresses — filter should drop it
 	msg := new(dns.Msg)
 	msg.Response = true
 	msg.Answer = []dns.RR{
@@ -671,7 +705,7 @@ func TestProcessPacket_UsesFilter(t *testing.T) {
 	data := packMsg(t, msg)
 
 	// With filters enabled, this should be dropped (all addresses filtered)
-	_, _, action := processPacket(data, Service, defaultTestConfig())
+	_, _, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
 	if action != Drop {
 		t.Error("packet with only link-local addresses should be dropped by filter")
 	}
@@ -680,7 +714,8 @@ func TestProcessPacket_UsesFilter(t *testing.T) {
 	cfg := defaultTestConfig()
 	cfg.Filtering.IPv4LinkLocal = false
 	cfg.Filtering.IPv6LinkLocal = false
-	_, _, action = processPacket(data, Service, cfg)
+	fc := filterConfigFromConfig(cfg)
+	_, _, action = processPacket(data, Service, fc, testLogger())
 	if action != Forward {
 		t.Error("packet should be forwarded when filters are disabled")
 	}
@@ -696,6 +731,8 @@ func TestProcessPacket_FilterConfigMapping(t *testing.T) {
 			IPv4LinkLocal: true,
 		},
 	}
+	fc := filterConfigFromConfig(cfg)
+	logger := testLogger()
 
 	// Response with IPv6 link-local only — should survive (IPv6 filter disabled)
 	msg := new(dns.Msg)
@@ -705,7 +742,7 @@ func TestProcessPacket_FilterConfigMapping(t *testing.T) {
 	}
 	data := packMsg(t, msg)
 
-	_, _, action := processPacket(data, Service, cfg)
+	_, _, action := processPacket(data, Service, fc, logger)
 	if action != Forward {
 		t.Error("IPv6 link-local should survive when IPv6LinkLocal filter is disabled")
 	}
@@ -718,7 +755,7 @@ func TestProcessPacket_FilterConfigMapping(t *testing.T) {
 	}
 	data2 := packMsg(t, msg2)
 
-	_, _, action = processPacket(data2, Service, cfg)
+	_, _, action = processPacket(data2, Service, fc, logger)
 	if action != Drop {
 		t.Error("IPv4 link-local should be dropped when IPv4LinkLocal filter is enabled")
 	}
