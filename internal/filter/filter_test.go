@@ -455,3 +455,66 @@ func TestFilter_SRVWithNoAddressRecords(t *testing.T) {
 		t.Errorf("Extra count = %d, want 1 (only unrelated A survives)", len(filtered.Extra))
 	}
 }
+
+// Test that hostname matching is case-insensitive per RFC 1035 §2.3.3.
+// An A record for "MyHost.local." should match an SRV target of "myhost.local.".
+func TestFilter_CaseInsensitiveHostnames(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.Response = true
+	msg.Answer = []dns.RR{
+		makePTR("_http._tcp.local.", "My Server._http._tcp.local."),
+	}
+	msg.Extra = []dns.RR{
+		// SRV target is lowercase
+		makeSRV("My Server._http._tcp.local.", "myhost.local.", 8080),
+		// A record owner name has mixed case — should still match
+		makeA("MyHost.LOCAL.", "192.168.1.50"),
+	}
+
+	filtered, drop := Filter(msg, defaultConfig())
+
+	if drop {
+		t.Fatal("Filter() drop = true, want false — case-insensitive match should keep SRV")
+	}
+
+	// PTR should survive (SRV target matches A record owner case-insensitively)
+	if len(filtered.Answer) != 1 {
+		t.Errorf("Answer count = %d, want 1 (PTR survives via case-insensitive match)", len(filtered.Answer))
+	}
+
+	// SRV and A should both survive
+	if len(filtered.Extra) != 2 {
+		t.Errorf("Extra count = %d, want 2 (SRV + A survive via case-insensitive match)", len(filtered.Extra))
+	}
+}
+
+// Test that PTR target matching is also case-insensitive.
+func TestFilter_CaseInsensitivePTR(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.Response = true
+	msg.Answer = []dns.RR{
+		// PTR target has different case than SRV owner name
+		makePTR("_http._tcp.local.", "my server._http._tcp.local."),
+	}
+	msg.Extra = []dns.RR{
+		makeSRV("My Server._http._tcp.local.", "myhost.local.", 8080),
+		makeA("myhost.local.", "169.254.1.1"), // link-local — filtered, orphaning the SRV
+	}
+
+	_, drop := Filter(msg, defaultConfig())
+
+	// All records should be removed: A is filtered, SRV dangles, PTR is orphaned.
+	// Case-insensitive matching ensures the PTR is correctly identified as orphaned.
+	if !drop {
+		t.Error("Filter() drop = false, want true — case-insensitive orphan detection should remove all records")
+	}
+}
+
+// Test that nil message is handled gracefully (defensive programming).
+// SPEC.md §7.3: malformed packets are dropped silently.
+func TestFilter_NilMessage(t *testing.T) {
+	_, drop := Filter(nil, defaultConfig())
+	if !drop {
+		t.Error("Filter(nil) drop = false, want true — nil message should be dropped")
+	}
+}
