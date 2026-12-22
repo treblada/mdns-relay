@@ -9,18 +9,18 @@ import (
 
 // mockInterfaceChecker returns a checker that reports the given interfaces
 // as existing and up. Interfaces not in the map report as non-existent.
-func mockInterfaceChecker(up map[string]bool) func(name string) (bool, bool) {
-	return func(name string) (bool, bool) {
+func mockInterfaceChecker(up map[string]bool) func(name string) (bool, bool, error) {
+	return func(name string) (bool, bool, error) {
 		isUp, exists := up[name]
-		return exists, exists && isUp
+		return exists, exists && isUp, nil
 	}
 }
 
 func withMockChecker(t *testing.T, up map[string]bool) {
 	t.Helper()
-	old := InterfaceChecker
-	InterfaceChecker = mockInterfaceChecker(up)
-	t.Cleanup(func() { InterfaceChecker = old })
+	old := interfaceChecker
+	interfaceChecker = mockInterfaceChecker(up)
+	t.Cleanup(func() { interfaceChecker = old })
 }
 
 func writeTempConfig(t *testing.T, content string) string {

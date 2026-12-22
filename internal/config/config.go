@@ -47,21 +47,24 @@ type rawLogging struct {
 	LogPackets *bool   `yaml:"log_packets"`
 }
 
-// InterfaceChecker reports whether a network interface exists and is up.
-// It is a package-level variable so tests can substitute a mock.
-var InterfaceChecker = defaultInterfaceChecker
+// interfaceChecker reports whether a network interface exists and is up
+// (administratively up and has carrier). It is a package-level variable
+// so tests can substitute a mock.
+var interfaceChecker = defaultInterfaceChecker
 
-func defaultInterfaceChecker(name string) (exists bool, up bool) {
+func defaultInterfaceChecker(name string) (exists bool, up bool, err error) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return false, false
+		return false, false, fmt.Errorf("list interfaces: %w", err)
 	}
 	for _, iface := range ifaces {
 		if iface.Name == name {
-			return true, iface.Flags&net.FlagUp != 0
+			// FlagUp: administratively up. FlagRunning: carrier detected.
+			up := iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagRunning != 0
+			return true, up, nil
 		}
 	}
-	return false, false
+	return false, false, nil
 }
 
 // Load reads a YAML config file from path, parses it, and applies default
@@ -108,6 +111,21 @@ func Load(path string) (*Config, error) {
 	return c, nil
 }
 
+// checkInterface validates a single interface: it must exist and be up.
+func checkInterface(name, label string) error {
+	exists, up, err := interfaceChecker(name)
+	if err != nil {
+		return fmt.Errorf("check %s: %w", label, err)
+	}
+	if !exists {
+		return fmt.Errorf("%s %q does not exist", label, name)
+	}
+	if !up {
+		return fmt.Errorf("%s %q is down (no carrier)", label, name)
+	}
+	return nil
+}
+
 // Validate checks the config against the rules in SPEC.md §8.3.
 func Validate(c *Config) error {
 	if c.ServiceInterface == "" {
@@ -120,20 +138,11 @@ func Validate(c *Config) error {
 		return fmt.Errorf("service_interface and discovery_interface must differ (both %q)", c.ServiceInterface)
 	}
 
-	exists, up := InterfaceChecker(c.ServiceInterface)
-	if !exists {
-		return fmt.Errorf("service_interface %q does not exist", c.ServiceInterface)
+	if err := checkInterface(c.ServiceInterface, "service_interface"); err != nil {
+		return err
 	}
-	if !up {
-		return fmt.Errorf("service_interface %q is down", c.ServiceInterface)
-	}
-
-	exists, up = InterfaceChecker(c.DiscoveryInterface)
-	if !exists {
-		return fmt.Errorf("discovery_interface %q does not exist", c.DiscoveryInterface)
-	}
-	if !up {
-		return fmt.Errorf("discovery_interface %q is down", c.DiscoveryInterface)
+	if err := checkInterface(c.DiscoveryInterface, "discovery_interface"); err != nil {
+		return err
 	}
 
 	switch c.Logging.Level {
