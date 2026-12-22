@@ -68,7 +68,9 @@ func runRelay(configPath string) int {
 	}
 
 	// Set up logging based on config.
-	logger := setupLogger(cfg)
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		Level: cfg.Logging.SlogLevel(),
+	}))
 	slog.SetDefault(logger)
 
 	logger.Info("starting mdns-relay",
@@ -79,6 +81,11 @@ func runRelay(configPath string) int {
 		"filter_ipv4_link_local", cfg.Filtering.IPv4LinkLocal,
 	)
 
+	// Set up graceful shutdown on SIGINT/SIGTERM before binding sockets,
+	// so a signal arriving during setup still triggers clean shutdown.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	// Create the forwarder. This binds sockets to both interfaces.
 	fwd, err := forwarder.New(cfg, logger)
 	if err != nil {
@@ -86,41 +93,18 @@ func runRelay(configPath string) int {
 		return 1
 	}
 
-	// Set up graceful shutdown on SIGINT/SIGTERM.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	logger.Info("forwarder started, waiting for packets")
 
 	// Run the forwarder until context is cancelled.
-	if err := fwd.Run(ctx); err != nil && ctx.Err() == nil {
+	// Run returns ctx.Err() on shutdown; context.Canceled is the expected
+	// graceful-shutdown path, anything else is a real error.
+	if err := fwd.Run(ctx); err != nil && err != context.Canceled {
 		logger.Error("forwarder exited with error", "error", err)
 		return 1
 	}
 
 	logger.Info("shutdown complete")
 	return 0
-}
-
-// setupLogger creates a slog.Logger configured per the config's logging
-// settings. Logs are written to stderr in a human-readable format.
-func setupLogger(cfg *config.Config) *slog.Logger {
-	var level slog.Level
-	switch cfg.Logging.Level {
-	case "debug":
-		level = slog.LevelDebug
-	case "warn":
-		level = slog.LevelWarn
-	case "error":
-		level = slog.LevelError
-	default:
-		level = slog.LevelInfo
-	}
-
-	handler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level: level,
-	})
-	return slog.New(handler)
 }
 
 func main() {

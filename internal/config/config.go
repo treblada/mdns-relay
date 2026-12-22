@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 
@@ -26,6 +27,22 @@ type FilteringConfig struct {
 type LoggingConfig struct {
 	Level      string `yaml:"level"`
 	LogPackets bool   `yaml:"log_packets"`
+}
+
+// SlogLevel returns the slog.Level corresponding to the configured level
+// string. Validate() guarantees Level is one of debug, info, warn, error
+// before this is called, so the default arm is unreachable in practice.
+func (l LoggingConfig) SlogLevel() slog.Level {
+	switch l.Level {
+	case "debug":
+		return slog.LevelDebug
+	case "warn":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
 }
 
 // rawConfig is used for YAML unmarshaling to detect which fields were

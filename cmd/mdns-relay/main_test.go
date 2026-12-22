@@ -5,8 +5,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-
-	"mdns-relay/internal/config"
 )
 
 // captureOutput runs fn while capturing stdout and stderr, returning both.
@@ -16,8 +14,14 @@ func captureOutput(t *testing.T, fn func() int) (exitCode int, stdout, stderr st
 	oldStdout := os.Stdout
 	oldStderr := os.Stderr
 
-	stdoutR, stdoutW, _ := os.Pipe()
-	stderrR, stderrW, _ := os.Pipe()
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe (stdout): %v", err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe (stderr): %v", err)
+	}
 
 	os.Stdout = stdoutW
 	os.Stderr = stderrW
@@ -129,33 +133,5 @@ func TestRun_InvalidFlag(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "flag provided but not defined") {
 		t.Errorf("stderr = %q, want it to contain flag error", stderr)
-	}
-}
-
-func TestSetupLogger_Levels(t *testing.T) {
-	tests := []struct {
-		name      string
-		level     string
-		wantLevel int
-	}{
-		{"debug", "debug", -4}, // slog.LevelDebug
-		{"info", "info", 0},    // slog.LevelInfo
-		{"warn", "warn", 4},    // slog.LevelWarn
-		{"error", "error", 8},  // slog.LevelError
-		{"unknown defaults to info", "trace", 0},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := &config.Config{
-				Logging: config.LoggingConfig{Level: tt.level},
-			}
-			logger := setupLogger(cfg)
-			if logger == nil {
-				t.Fatal("setupLogger returned nil")
-			}
-			// We can't easily check the level without importing slog internals,
-			// but we verify the logger is created without panic.
-		})
 	}
 }
