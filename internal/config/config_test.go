@@ -147,8 +147,46 @@ func TestLoad_FileNotFound(t *testing.T) {
 	if err == nil {
 		t.Fatal("Load() expected error for missing file, got nil")
 	}
-	if !strings.Contains(err.Error(), "read config") {
-		t.Errorf("Load() error = %q, want it to contain %q", err.Error(), "read config")
+	if !strings.Contains(err.Error(), "stat config") {
+		t.Errorf("Load() error = %q, want it to contain %q", err.Error(), "stat config")
+	}
+}
+
+func TestLoad_WorldWritableConfigRejected(t *testing.T) {
+	path := writeTempConfig(t, `
+service_interface: eth0
+discovery_interface: eth1
+`)
+	// Make the file world-writable — should be rejected.
+	if err := os.Chmod(path, 0o666); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("Load() expected error for world-writable config, got nil")
+	}
+	if !strings.Contains(err.Error(), "world-writable") {
+		t.Errorf("Load() error = %q, want it to contain %q", err.Error(), "world-writable")
+	}
+}
+
+func TestLoad_GroupWritableConfigRejected(t *testing.T) {
+	path := writeTempConfig(t, `
+service_interface: eth0
+discovery_interface: eth1
+`)
+	// Make the file group-writable — should be rejected.
+	if err := os.Chmod(path, 0o664); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("Load() expected error for group-writable config, got nil")
+	}
+	if !strings.Contains(err.Error(), "group- or world-writable") {
+		t.Errorf("Load() error = %q, want it to contain %q", err.Error(), "group- or world-writable")
 	}
 }
 

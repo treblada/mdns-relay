@@ -65,7 +65,9 @@ type Forwarder struct {
 	service   socketPair
 	discovery socketPair
 
-	logger *slog.Logger
+	logger    *slog.Logger
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // filterConfigFromConfig maps the config.FilteringConfig to filter.Config.
@@ -135,6 +137,12 @@ func newWithConns(cfg *config.Config, svcV4, svcV6, discV4, discV6 packetConn, l
 	}
 }
 
+// maxRecordsPerPacket caps the total number of resource records (Answer +
+// Authority + Additional) accepted in a single mDNS message. This prevents
+// CPU/memory amplification from crafted packets containing thousands of
+// tiny records inside a 9000-byte UDP payload.
+const maxRecordsPerPacket = 256
+
 // processPacket parses a raw mDNS packet, classifies it, applies forwarding
 // rules per SPEC.md §4.2, and filters addresses per SPEC.md §5.
 //
@@ -151,6 +159,15 @@ func processPacket(data []byte, srcSide Side, filterCfg filter.Config, logger *s
 	if err := msg.Unpack(data); err != nil {
 		// Malformed packet — drop and log at debug level per SPEC.md §7.3
 		logger.Debug("malformed packet dropped", "side", srcSide, "error", err)
+		return nil, 0, Drop
+	}
+
+	// Reject packets with an excessive number of records to prevent
+	// resource exhaustion (CPU/memory amplification via many tiny RRs).
+	totalRecords := len(msg.Answer) + len(msg.Ns) + len(msg.Extra)
+	if totalRecords > maxRecordsPerPacket {
+		logger.Debug("packet with too many records dropped",
+			"side", srcSide, "records", totalRecords, "max", maxRecordsPerPacket)
 		return nil, 0, Drop
 	}
 
@@ -205,11 +222,11 @@ func multicastAddr(ipv6 bool) *net.UDPAddr {
 
 // readerConfig holds the configuration for a single socket reader goroutine.
 type readerConfig struct {
-	conn     packetConn
-	srcSide  Side
-	ipv6     bool
-	dstPair  socketPair
-	name     string
+	conn    packetConn
+	srcSide Side
+	ipv6    bool
+	dstPair socketPair
+	name    string
 }
 
 // Run starts the main receive loop. It reads packets from all four sockets,
@@ -302,6 +319,11 @@ func (f *Forwarder) readLoop(ctx context.Context, r readerConfig) {
 
 		// SPEC.md §9.4: Legacy unicast queries from ephemeral source ports
 		// are ignored. Only multicast traffic (source port 5353) is processed.
+		//
+		// NOTE: This is a spec-compliance filter, NOT a security control.
+		// mDNS has no authentication (RFC 6762) — UDP source ports are
+		// trivially spoofable. Any host on the multicast group can send from
+		// port 5353. Do not rely on this check as an origin validator.
 		if udpAddr, ok := srcAddr.(*net.UDPAddr); ok {
 			if udpAddr.Port != 5353 {
 				continue
@@ -339,20 +361,24 @@ func (f *Forwarder) readLoop(ctx context.Context, r readerConfig) {
 	}
 }
 
-// Close shuts down all four sockets. It is safe to call multiple times.
+// Close shuts down all four sockets. It is safe to call multiple times
+// and from multiple goroutines — only the first call performs the actual
+// close; subsequent calls return the same result.
 func (f *Forwarder) Close() error {
-	var errs []error
+	f.closeOnce.Do(func() {
+		var errs []error
 
-	for _, conn := range []packetConn{f.service.v4, f.service.v6, f.discovery.v4, f.discovery.v6} {
-		if conn != nil {
-			if err := conn.Close(); err != nil {
-				errs = append(errs, err)
+		for _, conn := range []packetConn{f.service.v4, f.service.v6, f.discovery.v4, f.discovery.v6} {
+			if conn != nil {
+				if err := conn.Close(); err != nil {
+					errs = append(errs, err)
+				}
 			}
 		}
-	}
 
-	if len(errs) > 0 {
-		return fmt.Errorf("close errors: %v", errs)
-	}
-	return nil
+		if len(errs) > 0 {
+			f.closeErr = fmt.Errorf("close errors: %v", errs)
+		}
+	})
+	return f.closeErr
 }

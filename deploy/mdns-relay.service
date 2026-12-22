@@ -9,14 +9,11 @@ ExecStart=/usr/local/bin/mdns-relay -config /etc/mdns-relay.yaml
 Restart=on-failure
 RestartSec=5
 
-# Runs as root (systemd default). Required for SO_BINDTODEVICE.
-# Alternative: run as a dedicated user with capabilities instead:
-#   User=mdns-relay
-#   AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
-#   CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
-# Note: the setcap alternative (setcap 'cap_net_raw,cap_net_admin+ep')
-# requires NoNewPrivileges=false, as no_new_privs causes the kernel to
-# ignore file capabilities at execve.
+# Run as a dynamic user (no root). SO_BINDTODEVICE and multicast group
+# membership require CAP_NET_ADMIN and CAP_NET_RAW.
+DynamicUser=true
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
 
 # Hardening
 NoNewPrivileges=true
@@ -27,12 +24,19 @@ PrivateDevices=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
 RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
 RestrictNamespaces=true
 LockPersonality=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
 RemoveIPC=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryDenyWriteExecute=true
 
 [Install]
 WantedBy=multi-user.target

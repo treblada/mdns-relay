@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 
 // mockPacketConn implements packetConn for testing without real network I/O.
 type mockPacketConn struct {
+	mu       sync.Mutex
 	readCh   chan readResult
 	written  [][]byte
 	writeTo  []net.Addr
@@ -39,10 +41,13 @@ func newMockPacketConn() *mockPacketConn {
 }
 
 func (m *mockPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	if m.readErr != nil {
-		return 0, nil, m.readErr
+	m.mu.Lock()
+	readErr, closed := m.readErr, m.closed
+	m.mu.Unlock()
+	if readErr != nil {
+		return 0, nil, readErr
 	}
-	if m.closed {
+	if closed {
 		return 0, nil, net.ErrClosed
 	}
 	select {
@@ -61,6 +66,8 @@ func (m *mockPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 func (m *mockPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.writeErr != nil {
 		return 0, m.writeErr
 	}
@@ -75,8 +82,26 @@ func (m *mockPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (m *mockPacketConn) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.closed = true
 	return nil
+}
+
+// isClosed reports whether Close() has been called (thread-safe).
+func (m *mockPacketConn) isClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed
+}
+
+// writtenBytes returns a copy of all written packets (thread-safe).
+func (m *mockPacketConn) writtenBytes() [][]byte {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([][]byte, len(m.written))
+	copy(out, m.written)
+	return out
 }
 
 // feed sends a packet with source port 5353 (standard mDNS).
@@ -440,7 +465,7 @@ func TestRun_ForwardsServiceResponseToDiscovery(t *testing.T) {
 	go f.Run(ctx)
 	time.Sleep(100 * time.Millisecond)
 
-	if len(discV4.written) == 0 {
+	if len(discV4.writtenBytes()) == 0 {
 		t.Error("expected packet to be written to discovery IPv4 socket")
 	}
 }
@@ -466,10 +491,10 @@ func TestRun_DropsServiceQuery(t *testing.T) {
 	go f.Run(ctx)
 	time.Sleep(100 * time.Millisecond)
 
-	if len(discV4.written) > 0 || len(discV6.written) > 0 {
+	if len(discV4.writtenBytes()) > 0 || len(discV6.writtenBytes()) > 0 {
 		t.Error("query on service side should be dropped, not forwarded")
 	}
-	if len(svcV4.written) > 0 || len(svcV6.written) > 0 {
+	if len(svcV4.writtenBytes()) > 0 || len(svcV6.writtenBytes()) > 0 {
 		t.Error("query on service side should be dropped, not forwarded back")
 	}
 }
@@ -495,7 +520,7 @@ func TestRun_ForwardsDiscoveryQueryToService(t *testing.T) {
 	go f.Run(ctx)
 	time.Sleep(100 * time.Millisecond)
 
-	if len(svcV4.written) == 0 {
+	if len(svcV4.writtenBytes()) == 0 {
 		t.Error("expected query to be written to service IPv4 socket")
 	}
 }
@@ -524,7 +549,7 @@ func TestRun_DropsDiscoveryResponse(t *testing.T) {
 	go f.Run(ctx)
 	time.Sleep(100 * time.Millisecond)
 
-	if len(svcV4.written) > 0 || len(svcV6.written) > 0 {
+	if len(svcV4.writtenBytes()) > 0 || len(svcV6.writtenBytes()) > 0 {
 		t.Error("response on discovery side should be dropped, not forwarded")
 	}
 }
@@ -546,7 +571,7 @@ func TestRun_MalformedPacket_DoesNotCrash(t *testing.T) {
 	go f.Run(ctx)
 	time.Sleep(100 * time.Millisecond)
 
-	if len(discV4.written) > 0 || len(discV6.written) > 0 {
+	if len(discV4.writtenBytes()) > 0 || len(discV6.writtenBytes()) > 0 {
 		t.Error("malformed packet should be dropped, not forwarded")
 	}
 }
@@ -609,7 +634,7 @@ func TestRun_LegacyUnicastQuery_IgnoredBySourcePort(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	// Nothing should have been forwarded — legacy unicast is ignored.
-	if len(svcV4.written) > 0 || len(svcV6.written) > 0 {
+	if len(svcV4.writtenBytes()) > 0 || len(svcV6.writtenBytes()) > 0 {
 		t.Error("legacy unicast query (ephemeral source port) should be ignored per SPEC.md §9.4")
 	}
 }
@@ -629,17 +654,104 @@ func TestClose_ClosesAllSockets(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 
-	if !svcV4.closed {
+	if !svcV4.isClosed() {
 		t.Error("service IPv4 socket not closed")
 	}
-	if !svcV6.closed {
+	if !svcV6.isClosed() {
 		t.Error("service IPv6 socket not closed")
 	}
-	if !discV4.closed {
+	if !discV4.isClosed() {
 		t.Error("discovery IPv4 socket not closed")
 	}
-	if !discV6.closed {
+	if !discV6.isClosed() {
 		t.Error("discovery IPv6 socket not closed")
+	}
+}
+
+// Close() is safe to call multiple times — only the first call closes sockets.
+func TestClose_MultipleCallsSafe(t *testing.T) {
+	svcV4 := newMockPacketConn()
+	svcV6 := newMockPacketConn()
+	discV4 := newMockPacketConn()
+	discV6 := newMockPacketConn()
+
+	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6, testLogger())
+
+	if err := f.Close(); err != nil {
+		t.Fatalf("first Close() error = %v", err)
+	}
+	// Second and third calls should not panic or error.
+	if err := f.Close(); err != nil {
+		t.Fatalf("second Close() error = %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("third Close() error = %v", err)
+	}
+
+	if !svcV4.isClosed() || !svcV6.isClosed() || !discV4.isClosed() || !discV6.isClosed() {
+		t.Error("not all sockets were closed")
+	}
+}
+
+// Close() is safe to call concurrently from multiple goroutines.
+func TestClose_ConcurrentCallsSafe(t *testing.T) {
+	svcV4 := newMockPacketConn()
+	svcV6 := newMockPacketConn()
+	discV4 := newMockPacketConn()
+	discV6 := newMockPacketConn()
+
+	f := newWithConns(defaultTestConfig(), svcV4, svcV6, discV4, discV6, testLogger())
+
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = f.Close()
+		}()
+	}
+	wg.Wait()
+
+	if !svcV4.isClosed() || !svcV6.isClosed() || !discV4.isClosed() || !discV6.isClosed() {
+		t.Error("not all sockets were closed after concurrent Close()")
+	}
+}
+
+// Security: packets with more than maxRecordsPerPacket resource records are
+// dropped to prevent CPU/memory amplification.
+func TestProcessPacket_TooManyRecords_Dropped(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.Response = true
+	// Add maxRecordsPerPacket + 1 A records — should be dropped.
+	for i := 0; i <= maxRecordsPerPacket; i++ {
+		msg.Answer = append(msg.Answer, makeA("host.local.", "192.168.1.1"))
+	}
+	data, err := msg.Pack()
+	if err != nil {
+		t.Fatalf("Pack() error = %v", err)
+	}
+
+	_, _, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
+	if action != Drop {
+		t.Errorf("action = %v, want Drop for packet with %d records (max %d)", action, maxRecordsPerPacket+1, maxRecordsPerPacket)
+	}
+}
+
+// Security: packets with exactly maxRecordsPerPacket records are accepted.
+func TestProcessPacket_MaxRecords_Accepted(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.Response = true
+	for i := 0; i < maxRecordsPerPacket; i++ {
+		msg.Answer = append(msg.Answer, makeA("host.local.", "192.168.1.1"))
+	}
+	data, err := msg.Pack()
+	if err != nil {
+		t.Fatalf("Pack() error = %v", err)
+	}
+
+	_, _, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
+	if action != Forward {
+		t.Errorf("action = %v, want Forward for packet with exactly %d records", action, maxRecordsPerPacket)
 	}
 }
 

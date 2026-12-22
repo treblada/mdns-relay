@@ -86,7 +86,20 @@ func defaultInterfaceChecker(name string) (exists bool, up bool, err error) {
 
 // Load reads a YAML config file from path, parses it, and applies default
 // values for any fields not explicitly set.
+//
+// The config file must not be group- or world-writable to prevent
+// privilege escalation when the daemon runs with elevated privileges.
 func Load(path string) (*Config, error) {
+	// Validate file permissions before reading — reject group/world-writable
+	// config files to prevent tampering by unprivileged users.
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat config: %w", err)
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return nil, fmt.Errorf("config file %s is group- or world-writable (mode %04o) — refusing to load", path, info.Mode().Perm())
+	}
+
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
