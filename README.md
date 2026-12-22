@@ -86,6 +86,7 @@ go build -o mdns-relay ./cmd/mdns-relay
 sudo cp mdns-relay /usr/local/bin/
 sudo cp deploy/mdns-relay.service /etc/systemd/system/
 sudo cp configs/mdns-relay.yaml.example /etc/mdns-relay.yaml
+sudo systemctl daemon-reload   # re-read unit files after copying/editing them
 sudo systemctl enable --now mdns-relay
 ```
 
