@@ -10,16 +10,30 @@ ExecStart=/usr/local/bin/mdns-relay -config /etc/mdns-relay.yaml
 Restart=on-failure
 RestartSec=5
 
-# Required for SO_BINDTODEVICE and multicast socket options.
-# Alternatively, run as root or use setcap:
-#   setcap 'cap_net_raw,cap_net_admin+ep' /usr/local/bin/mdns-relay
-AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
-CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+# Run as root. Required for SO_BINDTODEVICE and multicast group membership.
+# Alternative: run as a dedicated user with capabilities instead:
+#   User=mdns-relay
+#   AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+#   CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+#   (then: setcap 'cap_net_raw,cap_net_admin+ep' /usr/local/bin/mdns-relay)
+User=root
+Group=root
 
 # Hardening
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
 
 [Install]
 WantedBy=multi-user.target
