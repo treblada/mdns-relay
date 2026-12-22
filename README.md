@@ -1,0 +1,79 @@
+# mdns-relay
+
+A unidirectional mDNS forwarder for Linux. Makes services on one network discoverable on another, while keeping the reverse direction invisible. Filters out link-local addresses that would be unreachable on the destination network.
+
+## What it does
+
+```
+Service network (eth0)              Discovery network (eth1)
+       │                                    │
+  mDNS responses ──→ filter ──→ rewrite ──→ multicast to discovery network
+       │                                    │
+  mDNS queries    ←── forward ←─────────────── multicast from discovery network
+       │                                    │
+  (queries from service side: dropped)      (responses from discovery side: dropped)
+```
+
+Services advertised on the **service interface** become discoverable on the **discovery interface**. Services on the discovery interface remain **invisible** on the service interface.
+
+### Address filtering
+
+mDNS packets carry IP addresses in their payload (A and AAAA records). Some of these addresses are only valid on the local link and would be unreachable on the other network:
+
+| Address range | Type | Action |
+|--------------|------|--------|
+| `fe80::/10` | IPv6 link-local | **Stripped** from AAAA records |
+| `169.254.0.0/16` | IPv4 link-local | **Stripped** from A records |
+| `fc00::/7` | IPv6 ULA | Kept |
+| `2000::/3` | IPv6 global | Kept |
+| Private/public IPv4 | IPv4 | Kept |
+
+When all addresses for a host are stripped, its SRV and PTR records are also removed to avoid dangling references.
+
+## Why not avahi's reflector?
+
+Avahi's `enable-reflector` mirrors mDNS **bidirectionally** — both networks see each other's services. mdns-relay enforces **one-way visibility**: the discovery network sees the service network's services, but the service network never learns about discovery-network services. This is useful for segmented networks (e.g., IoT VLAN → main LAN) where you want controlled exposure.
+
+See [ADR-0002](docs/adr/0002-one-way-service-visibility.md) for the full rationale.
+
+## Documentation
+
+- **[SPEC.md](docs/SPEC.md)** — Full technical specification
+- **[GLOSSARY.md](GLOSSARY.md)** — Domain vocabulary
+- **[ADR-0001](docs/adr/0001-modifying-forwarder.md)** — Why a modifying forwarder, not a full proxy
+- **[ADR-0002](docs/adr/0002-one-way-service-visibility.md)** — Why one-way service visibility
+
+## Configuration
+
+```yaml
+service_interface: eth0       # where services originate
+discovery_interface: eth1     # where services become visible
+
+filtering:
+  ipv6_link_local: true       # strip fe80::/10 from AAAA records
+  ipv4_link_local: true       # strip 169.254.0.0/16 from A records
+
+logging:
+  level: info                 # debug, info, warn, error
+  log_packets: false          # log every forwarded/dropped packet
+```
+
+See [configs/mdns-relay.yaml.example](configs/mdns-relay.yaml.example).
+
+## Deployment
+
+Standalone Go binary + systemd unit. Requires Linux (uses `SO_BINDTODEVICE`, `SO_REUSEPORT`).
+
+```bash
+go build -o mdns-relay ./cmd/mdns-relay
+sudo cp mdns-relay /usr/local/bin/
+sudo cp deploy/mdns-relay.service /etc/systemd/system/
+sudo cp configs/mdns-relay.yaml.example /etc/mdns-relay.yaml
+sudo systemctl enable --now mdns-relay
+```
+
+See [deploy/mdns-relay.service](deploy/mdns-relay.service).
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).

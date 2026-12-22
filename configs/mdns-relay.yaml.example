@@ -1,0 +1,25 @@
+# mdns-relay configuration
+#
+# Service interface: the network segment where mDNS services originate.
+# Responses received here are filtered and forwarded to the discovery interface.
+service_interface: eth0
+
+# Discovery interface: the network segment where services should become visible.
+# Queries received here are filtered and forwarded to the service interface.
+discovery_interface: eth1
+
+filtering:
+  # Strip IPv6 link-local addresses (fe80::/10) from AAAA records.
+  # These are only valid on the local link and unreachable on the other network.
+  ipv6_link_local: true
+
+  # Strip IPv4 link-local addresses (169.254.0.0/16) from A records.
+  # These are only valid on the local link and unreachable on the other network.
+  ipv4_link_local: true
+
+logging:
+  # Log level: debug, info, warn, error
+  level: info
+
+  # Log every forwarded and dropped packet (very verbose, useful for debugging)
+  log_packets: false
