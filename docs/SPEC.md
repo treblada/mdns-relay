@@ -27,7 +27,7 @@ Additionally, mdns-relay **filters link-local IP addresses** from forwarded pack
 - **NG1**: Bidirectional mirroring — this is explicitly not avahi's reflector.
 - **NG2**: Full mDNS stack — mdns-relay does not terminate mDNS, maintain a service cache, or answer queries itself.
 - **NG3**: Unicast mDNS — only multicast traffic (224.0.0.251:5353, [ff02::fb]:5353) is processed.
-- **NG4**: Non-Linux platforms — Linux only (uses `SO_BINDTODEVICE`, `SO_REUSEPORT`).
+- **NG4**: Non-Linux platforms — Linux only (uses `SO_BINDTODEVICE`, `SO_REUSEADDR`, `SO_REUSEPORT`).
 - **NG5**: mDNS query initiation — mdns-relay never generates its own queries.
 - **NG6**: Service caching — no state is maintained between packets.
 
@@ -168,13 +168,23 @@ Two UDP sockets are created, one per interface:
 | Setting | Value | Purpose |
 |---------|-------|---------|
 | `SO_BINDTODEVICE` | interface name | Bind socket to specific interface |
-| `SO_REUSEPORT` | enabled | Coexist with avahi/systemd-resolved on port 5353 |
+| `SO_REUSEADDR` | enabled | Coexist with wildcard holders of port 5353 regardless of eUID (with group-address bind, see note) |
+| `SO_REUSEPORT` | enabled | Allow same-UID mDNS stacks to share port 5353 (secondary mechanism) |
 | `IP_MULTICAST_TTL` | 255 | RFC 6762 requirement for mDNS |
 | `IP_MULTICAST_LOOP` | disabled (0) | Don't receive own forwarded packets |
-| Bind address | `0.0.0.0:5353` / `[::]:5353` | Receive all multicast traffic on the interface |
+| Bind address | `224.0.0.251:5353` / `[ff02::fb]:5353` (group address, **not** wildcard) | Receive mDNS multicast; coexist with wildcard holders via `SO_REUSEADDR` |
 | Multicast group join | `224.0.0.251` / `ff02::fb` | Join mDNS multicast group on the interface |
 
 Four sockets total: IPv4+IPv6 on service interface, IPv4+IPv6 on discovery interface.
+
+**Coexistence note (added after field diagnosis, 2026-12):** avahi-daemon holds the
+wildcard address `0.0.0.0:5353` / `[::]:5353` under its own eUID (the `avahi` user).
+Linux only permits `SO_REUSEPORT` port sharing between sockets with the **same
+effective UID**, so a wildcard bind here fails with `EADDRINUSE` for any other UID —
+root and systemd `DynamicUser` included. Binding the multicast **group address**
+with `SO_REUSEADDR` set sidesteps the UID check entirely; verified against
+avahi-daemon 0.8 on Linux 6.x (bind succeeds as root, as the avahi user, and as an
+arbitrary unprivileged UID). A wildcard bind must not be reintroduced.
 
 ### 6.2 Sending
 
@@ -189,6 +199,7 @@ When forwarding a packet to the opposite interface:
 
 - Packets are received on the bound socket for each interface
 - Only multicast packets are processed (destination is the mDNS multicast group)
+- Because the socket binds the group address (not the wildcard), only packets destined to the mDNS multicast group are received; unicast to the host's own address is not received (consistent with NG3)
 - Unicast mDNS traffic is ignored
 - TTL of received packets is **not** checked (lenient per design decision Q13)
 
@@ -357,7 +368,7 @@ mdns-relay/
 | `gopkg.in/yaml.v3` | YAML config parsing |
 | `golang.org/x/net/ipv4` | IPv4 multicast socket options |
 | `golang.org/x/net/ipv6` | IPv6 multicast socket options |
-| `golang.org/x/sys/unix` | Linux socket options (SO_BINDTODEVICE, SO_REUSEPORT) |
+| `golang.org/x/sys/unix` | Linux socket options (SO_BINDTODEVICE, SO_REUSEADDR, SO_REUSEPORT) |
 
 ## 12. Deployment
 
@@ -369,15 +380,17 @@ go build -o mdns-relay ./cmd/mdns-relay
 
 ### 12.2 systemd Service
 
-See [deploy/mdns-relay.service](../../deploy/mdns-relay.service). The service runs as root (required for `SO_BINDTODEVICE` and multicast group membership on some kernels).
+See [deploy/mdns-relay.service](../../deploy/mdns-relay.service). The service runs as a
+systemd `DynamicUser` (unprivileged, transient UID) with `AmbientCapabilities` — it does
+**not** run as root.
 
 ### 12.3 Capabilities
 
-If running as non-root, the binary needs:
-- `CAP_NET_RAW` — for raw multicast socket options
-- `CAP_NET_ADMIN` — for `SO_BINDTODEVICE`
-
-These can be granted via `setcap` or systemd `AmbientCapabilities`.
+On Linux ≥ 5.7 no capabilities are strictly required: `SO_BINDTODEVICE` on a fresh
+socket is unprivileged since kernel 5.7, and multicast group membership needs no
+privilege. The unit still grants `CAP_NET_RAW` and `CAP_NET_ADMIN` via
+`AmbientCapabilities` to cover older kernels (`SO_BINDTODEVICE` required `CAP_NET_RAW`
+before 5.7). These can also be granted via `setcap` if running outside systemd.
 
 ## 13. Future Considerations
 

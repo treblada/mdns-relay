@@ -215,9 +215,9 @@ func processPacket(data []byte, srcSide Side, filterCfg filter.Config, logger *s
 // IPv4 uses 224.0.0.251:5353, IPv6 uses [ff02::fb]:5353.
 func multicastAddr(ipv6 bool) *net.UDPAddr {
 	if ipv6 {
-		return &net.UDPAddr{IP: net.ParseIP("ff02::fb"), Port: 5353}
+		return &net.UDPAddr{IP: net.ParseIP(mdnsGroupIPv6), Port: mdnsPort}
 	}
-	return &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: 5353}
+	return &net.UDPAddr{IP: net.ParseIP(mdnsGroupIPv4), Port: mdnsPort}
 }
 
 // readerConfig holds the configuration for a single socket reader goroutine.
@@ -325,7 +325,7 @@ func (f *Forwarder) readLoop(ctx context.Context, r readerConfig) {
 		// trivially spoofable. Any host on the multicast group can send from
 		// port 5353. Do not rely on this check as an origin validator.
 		if udpAddr, ok := srcAddr.(*net.UDPAddr); ok {
-			if udpAddr.Port != 5353 {
+			if udpAddr.Port != mdnsPort {
 				continue
 			}
 		}

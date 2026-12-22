@@ -79,7 +79,9 @@ See [configs/mdns-relay.yaml.example](configs/mdns-relay.yaml.example).
 
 ## Deployment
 
-Standalone Go binary + systemd unit. Requires Linux (uses `SO_BINDTODEVICE`, `SO_REUSEPORT`).
+Standalone Go binary + systemd unit. Requires Linux (uses `SO_BINDTODEVICE`, `SO_REUSEADDR`, `SO_REUSEPORT`).
+
+The service runs unprivileged (systemd `DynamicUser`) and coexists with avahi-daemon on port 5353: the socket binds the mDNS **multicast group address** rather than the wildcard address, which Linux admits alongside avahi's wildcard socket regardless of UID. (A wildcard bind would require matching avahi's eUID — Linux only allows `SO_REUSEPORT` port sharing between identical effective UIDs — and fails with `EADDRINUSE`.) See SPEC.md §6.1.
 
 ```bash
 go build -o mdns-relay ./cmd/mdns-relay

@@ -17,19 +17,23 @@ import (
 // for mDNS per SPEC.md §6.1:
 //
 //   - SO_BINDTODEVICE set to the interface name
-//   - SO_REUSEPORT enabled (coexist with avahi/systemd-resolved)
+//   - SO_REUSEADDR + SO_REUSEPORT enabled
 //   - IP_MULTICAST_TTL set to 255 (RFC 6762 requirement)
 //   - IP_MULTICAST_LOOP disabled (don't receive own forwarded packets)
-//   - Bound to 0.0.0.0:5353 (IPv4) or [::]:5353 (IPv6)
+//   - Bound to the mDNS group address 224.0.0.251:5353 (IPv4) or
+//     [ff02::fb]:5353 (IPv6) — NOT the wildcard address; see mdnsBindIP
 //   - Joined to multicast group 224.0.0.251 (IPv4) or ff02::fb (IPv6)
 //
 // The socket is created via unix.Socket directly (not net.ListenPacket) so
-// that SO_REUSEPORT and SO_BINDTODEVICE can be set BEFORE bind(). On Linux,
-// SO_REUSEPORT must be set on both sockets before either binds — setting it
-// after bind has no effect and coexistence with avahi would fail with
-// EADDRINUSE.
+// that the socket options can be set BEFORE bind().
 //
-// When ipv6 is true, an IPv6 socket is created; otherwise IPv4.
+// Coexistence with avahi-daemon on port 5353: avahi holds the wildcard
+// address (0.0.0.0:5353 / [::]:5353) under its own eUID (the avahi user).
+// Linux only permits SO_REUSEPORT port sharing between sockets with the
+// same effective UID, so a wildcard bind here fails with EADDRINUSE for
+// any other UID — root and systemd DynamicUser included. Binding the
+// multicast group address with SO_REUSEADDR set sidesteps the UID check
+// entirely (verified against avahi-daemon 0.8 on Linux 6.x).
 func newSocket(iface string, ipv6 bool, logger *slog.Logger) (packetConn, error) {
 	ifaceObj, err := net.InterfaceByName(iface)
 	if err != nil {
@@ -37,16 +41,12 @@ func newSocket(iface string, ipv6 bool, logger *slog.Logger) (packetConn, error)
 	}
 
 	var domain int
-	var bindIP, groupIP string
 	if ipv6 {
 		domain = unix.AF_INET6
-		bindIP = "::"
-		groupIP = "ff02::fb"
 	} else {
 		domain = unix.AF_INET
-		bindIP = "0.0.0.0"
-		groupIP = "224.0.0.251"
 	}
+	groupIP := mdnsBindIP(ipv6)
 
 	// Step 1: Create the raw socket.
 	fd, err := unix.Socket(domain, unix.SOCK_DGRAM, 0)
@@ -58,8 +58,18 @@ func newSocket(iface string, ipv6 bool, logger *slog.Logger) (packetConn, error)
 	cleanup := func() { unix.Close(fd) }
 
 	// Step 2: Set socket options BEFORE bind.
-	// SO_REUSEPORT — allow coexistence with avahi/systemd-resolved on port 5353.
-	// Must be set before bind on Linux for it to take effect.
+	// SO_REUSEADDR — together with the group-address bind (step 3), this
+	// permits coexistence with wildcard holders of port 5353 such as
+	// avahi-daemon, regardless of the holder's eUID.
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("SO_REUSEADDR: %w", err)
+	}
+
+	// SO_REUSEPORT — allows same-UID mDNS stacks to share port 5353.
+	// Not the primary coexistence mechanism (that is SO_REUSEADDR plus
+	// the group-address bind); kept because it is harmless and helps
+	// same-UID stacks.
 	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("SO_REUSEPORT: %w", err)
@@ -71,16 +81,21 @@ func newSocket(iface string, ipv6 bool, logger *slog.Logger) (packetConn, error)
 		return nil, fmt.Errorf("SO_BINDTODEVICE %q: %w", iface, err)
 	}
 
-	// Step 3: Bind to port 5353 on all addresses.
+	// Step 3: Bind to the mDNS multicast group address on port 5353
+	// (not the wildcard address) — see mdnsBindIP for the rationale.
 	var sa unix.Sockaddr
 	if ipv6 {
-		sa = &unix.SockaddrInet6{Port: 5353}
+		var addr [16]byte
+		copy(addr[:], groupIP.To16())
+		sa = &unix.SockaddrInet6{Port: mdnsPort, Addr: addr}
 	} else {
-		sa = &unix.SockaddrInet4{Port: 5353}
+		var addr [4]byte
+		copy(addr[:], groupIP.To4())
+		sa = &unix.SockaddrInet4{Port: mdnsPort, Addr: addr}
 	}
 	if err := unix.Bind(fd, sa); err != nil {
 		cleanup()
-		return nil, fmt.Errorf("bind %s:5353: %w", bindIP, err)
+		return nil, fmt.Errorf("bind %s:%d: %w", groupIP, mdnsPort, err)
 	}
 
 	// Step 4: Convert the raw fd to a *net.UDPConn for use with golang.org/x/net.
@@ -114,15 +129,15 @@ func newSocket(iface string, ipv6 bool, logger *slog.Logger) (packetConn, error)
 	logger.Debug("socket created",
 		"interface", iface,
 		"ipv6", ipv6,
-		"bind", bindIP+":5353",
-		"group", groupIP,
+		"bind", fmt.Sprintf("%s:%d", groupIP, mdnsPort),
+		"group", groupIP.String(),
 	)
 
 	return &udpPacketConn{conn: udpConn}, nil
 }
 
 // setupIPv4Socket configures IPv4 multicast options per SPEC.md §6.1.
-func setupIPv4Socket(conn *net.UDPConn, iface *net.Interface, groupAddr string) error {
+func setupIPv4Socket(conn *net.UDPConn, iface *net.Interface, groupIP net.IP) error {
 	p := ipv4.NewPacketConn(conn)
 
 	// IP_MULTICAST_TTL = 255 (RFC 6762 requirement for mDNS).
@@ -141,16 +156,15 @@ func setupIPv4Socket(conn *net.UDPConn, iface *net.Interface, groupAddr string) 
 	}
 
 	// Join the mDNS multicast group 224.0.0.251 on this interface.
-	groupIP := net.ParseIP(groupAddr)
-	if err := p.JoinGroup(iface, &net.UDPAddr{IP: groupIP, Port: 5353}); err != nil {
-		return fmt.Errorf("JoinGroup %s: %w", groupAddr, err)
+	if err := p.JoinGroup(iface, &net.UDPAddr{IP: groupIP, Port: mdnsPort}); err != nil {
+		return fmt.Errorf("JoinGroup %s: %w", groupIP, err)
 	}
 
 	return nil
 }
 
 // setupIPv6Socket configures IPv6 multicast options per SPEC.md §6.1.
-func setupIPv6Socket(conn *net.UDPConn, iface *net.Interface, groupAddr string) error {
+func setupIPv6Socket(conn *net.UDPConn, iface *net.Interface, groupIP net.IP) error {
 	p := ipv6.NewPacketConn(conn)
 
 	// IPV6_MULTICAST_HOPS = 255 (RFC 6762 requirement for mDNS).
@@ -169,9 +183,8 @@ func setupIPv6Socket(conn *net.UDPConn, iface *net.Interface, groupAddr string) 
 	}
 
 	// Join the mDNS multicast group ff02::fb on this interface.
-	groupIP := net.ParseIP(groupAddr)
-	if err := p.JoinGroup(iface, &net.UDPAddr{IP: groupIP, Port: 5353}); err != nil {
-		return fmt.Errorf("JoinGroup %s: %w", groupAddr, err)
+	if err := p.JoinGroup(iface, &net.UDPAddr{IP: groupIP, Port: mdnsPort}); err != nil {
+		return fmt.Errorf("JoinGroup %s: %w", groupIP, err)
 	}
 
 	return nil

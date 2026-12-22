@@ -1,5 +1,6 @@
 # Binaries
 /mdns-relay
+/mdns-relay-*
 *.exe
 *.exe~
 *.dll
