@@ -4,14 +4,31 @@ A unidirectional mDNS forwarder for Linux. Makes services on one network discove
 
 ## What it does
 
-```
-Service network (eth0)              Discovery network (eth1)
-       │                                    │
-  mDNS responses ──→ filter ──→ rewrite ──→ multicast to discovery network
-       │                                    │
-  mDNS queries    ←── forward ←─────────────── multicast from discovery network
-       │                                    │
-  (queries from service side: dropped)      (responses from discovery side: dropped)
+```mermaid
+flowchart LR
+    subgraph ETH0["Service interface (eth0)"]
+        R0["mDNS responses (QR=1)"]
+        Q0["mDNS queries (QR=0)"]
+        G0[("multicast group<br/>224.0.0.251 / ff02::fb")]
+    end
+
+    subgraph RELAY["mdns-relay"]
+        direction LR
+        F1["Filter + rewrite<br/>strip link-local A/AAAA"]
+        F2["Filter + rewrite<br/>strip link-local A/AAAA"]
+        X["Drop"]
+    end
+
+    subgraph ETH1["Discovery interface (eth1)"]
+        Q1["mDNS queries (QR=0)"]
+        R1["mDNS responses (QR=1)"]
+        G1[("multicast group<br/>224.0.0.251 / ff02::fb")]
+    end
+
+    R0 --> F1 --> G1
+    Q1 --> F2 --> G0
+    Q0 --> X
+    R1 --> X
 ```
 
 Services advertised on the **service interface** become discoverable on the **discovery interface**. Services on the discovery interface remain **invisible** on the service interface.
