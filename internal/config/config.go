@@ -1,1 +1,147 @@
 package config
+
+import (
+	"fmt"
+	"net"
+	"os"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config holds the application configuration.
+type Config struct {
+	ServiceInterface   string          `yaml:"service_interface"`
+	DiscoveryInterface string          `yaml:"discovery_interface"`
+	Filtering          FilteringConfig `yaml:"filtering"`
+	Logging            LoggingConfig   `yaml:"logging"`
+}
+
+// FilteringConfig holds address filtering settings.
+type FilteringConfig struct {
+	IPv6LinkLocal bool `yaml:"ipv6_link_local"`
+	IPv4LinkLocal bool `yaml:"ipv4_link_local"`
+}
+
+// LoggingConfig holds logging settings.
+type LoggingConfig struct {
+	Level      string `yaml:"level"`
+	LogPackets bool   `yaml:"log_packets"`
+}
+
+// rawConfig is used for YAML unmarshaling to detect which fields were
+// explicitly set versus left at zero value, so defaults can be applied.
+type rawConfig struct {
+	ServiceInterface   *string      `yaml:"service_interface"`
+	DiscoveryInterface *string      `yaml:"discovery_interface"`
+	Filtering          rawFiltering `yaml:"filtering"`
+	Logging            rawLogging   `yaml:"logging"`
+}
+
+type rawFiltering struct {
+	IPv6LinkLocal *bool `yaml:"ipv6_link_local"`
+	IPv4LinkLocal *bool `yaml:"ipv4_link_local"`
+}
+
+type rawLogging struct {
+	Level      *string `yaml:"level"`
+	LogPackets *bool   `yaml:"log_packets"`
+}
+
+// InterfaceChecker reports whether a network interface exists and is up.
+// It is a package-level variable so tests can substitute a mock.
+var InterfaceChecker = defaultInterfaceChecker
+
+func defaultInterfaceChecker(name string) (exists bool, up bool) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false, false
+	}
+	for _, iface := range ifaces {
+		if iface.Name == name {
+			return true, iface.Flags&net.FlagUp != 0
+		}
+	}
+	return false, false
+}
+
+// Load reads a YAML config file from path, parses it, and applies default
+// values for any fields not explicitly set.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+
+	var raw rawConfig
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+
+	c := &Config{}
+
+	if raw.ServiceInterface != nil {
+		c.ServiceInterface = *raw.ServiceInterface
+	}
+	if raw.DiscoveryInterface != nil {
+		c.DiscoveryInterface = *raw.DiscoveryInterface
+	}
+
+	// Filtering defaults: both link-local filters default to true.
+	c.Filtering.IPv6LinkLocal = true
+	if raw.Filtering.IPv6LinkLocal != nil {
+		c.Filtering.IPv6LinkLocal = *raw.Filtering.IPv6LinkLocal
+	}
+	c.Filtering.IPv4LinkLocal = true
+	if raw.Filtering.IPv4LinkLocal != nil {
+		c.Filtering.IPv4LinkLocal = *raw.Filtering.IPv4LinkLocal
+	}
+
+	// Logging defaults: level "info", log_packets false.
+	c.Logging.Level = "info"
+	if raw.Logging.Level != nil {
+		c.Logging.Level = *raw.Logging.Level
+	}
+	if raw.Logging.LogPackets != nil {
+		c.Logging.LogPackets = *raw.Logging.LogPackets
+	}
+
+	return c, nil
+}
+
+// Validate checks the config against the rules in SPEC.md §8.3.
+func Validate(c *Config) error {
+	if c.ServiceInterface == "" {
+		return fmt.Errorf("service_interface is required")
+	}
+	if c.DiscoveryInterface == "" {
+		return fmt.Errorf("discovery_interface is required")
+	}
+	if c.ServiceInterface == c.DiscoveryInterface {
+		return fmt.Errorf("service_interface and discovery_interface must differ (both %q)", c.ServiceInterface)
+	}
+
+	exists, up := InterfaceChecker(c.ServiceInterface)
+	if !exists {
+		return fmt.Errorf("service_interface %q does not exist", c.ServiceInterface)
+	}
+	if !up {
+		return fmt.Errorf("service_interface %q is down", c.ServiceInterface)
+	}
+
+	exists, up = InterfaceChecker(c.DiscoveryInterface)
+	if !exists {
+		return fmt.Errorf("discovery_interface %q does not exist", c.DiscoveryInterface)
+	}
+	if !up {
+		return fmt.Errorf("discovery_interface %q is down", c.DiscoveryInterface)
+	}
+
+	switch c.Logging.Level {
+	case "debug", "info", "warn", "error":
+		// valid
+	default:
+		return fmt.Errorf("logging.level must be one of debug, info, warn, error (got %q)", c.Logging.Level)
+	}
+
+	return nil
+}
