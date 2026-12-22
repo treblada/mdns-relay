@@ -1,6 +1,5 @@
 [Unit]
 Description=mdns-relay — unidirectional mDNS forwarder
-Documentation=https://github.com/yourorg/mdns-relay
 After=network-online.target
 Wants=network-online.target
 
@@ -10,14 +9,14 @@ ExecStart=/usr/local/bin/mdns-relay -config /etc/mdns-relay.yaml
 Restart=on-failure
 RestartSec=5
 
-# Run as root. Required for SO_BINDTODEVICE and multicast group membership.
+# Runs as root (systemd default). Required for SO_BINDTODEVICE.
 # Alternative: run as a dedicated user with capabilities instead:
 #   User=mdns-relay
 #   AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
 #   CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
-#   (then: setcap 'cap_net_raw,cap_net_admin+ep' /usr/local/bin/mdns-relay)
-User=root
-Group=root
+# Note: the setcap alternative (setcap 'cap_net_raw,cap_net_admin+ep')
+# requires NoNewPrivileges=false, as no_new_privs causes the kernel to
+# ignore file capabilities at execve.
 
 # Hardening
 NoNewPrivileges=true
