@@ -84,9 +84,17 @@ Standalone Go binary + systemd unit. Requires Linux (uses `SO_BINDTODEVICE`, `SO
 
 The service runs unprivileged (systemd `DynamicUser`) and coexists with avahi-daemon on port 5353: the socket binds the mDNS **multicast group address** rather than the wildcard address, which Linux admits alongside avahi's wildcard socket regardless of UID. (A wildcard bind would require matching avahi's eUID — Linux only allows `SO_REUSEPORT` port sharing between identical effective UIDs — and fails with `EADDRINUSE`.) See SPEC.md §6.1.
 
+Build using the Makefile (see [Makefile](Makefile) for all targets):
+
 ```bash
-go build -o mdns-relay ./cmd/mdns-relay
-sudo cp mdns-relay /usr/local/bin/
+make build        # cross-compile for all platforms into dist/
+make build-linux-amd64  # or build for a single platform
+```
+
+Then deploy:
+
+```bash
+sudo cp dist/mdns-relay-linux-amd64 /usr/local/bin/mdns-relay
 sudo cp deploy/mdns-relay.service /etc/systemd/system/
 sudo cp configs/mdns-relay.yaml.example /etc/mdns-relay.yaml
 sudo systemctl daemon-reload   # re-read unit files after copying/editing them

@@ -374,6 +374,15 @@ mdns-relay/
 
 ### 12.1 Building
 
+Use the Makefile to cross-compile for all supported platforms:
+
+```bash
+make build              # all platforms into dist/
+make build-linux-amd64  # single platform
+```
+
+Or build directly with Go:
+
 ```bash
 go build -o mdns-relay ./cmd/mdns-relay
 ```

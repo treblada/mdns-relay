@@ -66,7 +66,14 @@ A sighting on the service interface would be ambiguous.
 
 ## 3. Build the Injector
 
-On the relay host (or cross-compile and copy the binary):
+On the relay host (or cross-compile and copy the binary). Use the Makefile:
+
+```bash
+make build-linux-amd64    # or your target platform
+sudo cp dist/mdns-inject-linux-amd64 /usr/local/bin/mdns-inject
+```
+
+Or build directly with Go:
 
 ```bash
 go build -o mdns-inject ./cmd/mdns-inject
