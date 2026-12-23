@@ -339,10 +339,9 @@ mdns-relay/
 │       ├── forwarder.go             # Socket setup, packet receive/send loop
 │       ├── socket_linux.go          # Linux-specific socket options
 │       └── forwarder_test.go
-├── configs/
-│   └── mdns-relay.yaml.example
 ├── deploy/
-│   └── mdns-relay.service           # systemd unit file
+│   ├── mdns-relay.service           # systemd unit file
+│   └── mdns-relay.yaml.example      # example configuration
 └── docs/
     ├── SPEC.md                      # This file
     └── adr/

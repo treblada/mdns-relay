@@ -6,7 +6,7 @@ You then check whether that marker appears on the other interface.
 
 Throughout this document, `$SVC` is the service interface and `$DISC` is the
 discovery interface from your `/etc/mdns-relay.yaml`. The examples use the
-same placeholder values as `configs/mdns-relay.yaml.example`:
+same placeholder values as `deploy/mdns-relay.yaml.example`:
 
 ```bash
 SVC=eth0    # service interface: services originate here

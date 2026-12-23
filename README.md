@@ -76,7 +76,7 @@ logging:
   log_packets: false          # log every forwarded/dropped packet
 ```
 
-See [configs/mdns-relay.yaml.example](configs/mdns-relay.yaml.example).
+See [deploy/mdns-relay.yaml.example](deploy/mdns-relay.yaml.example).
 
 ## Deployment
 
@@ -96,7 +96,7 @@ Then deploy:
 ```bash
 sudo cp dist/mdns-relay-linux-amd64 /usr/local/bin/mdns-relay
 sudo cp deploy/mdns-relay.service /etc/systemd/system/
-sudo cp configs/mdns-relay.yaml.example /etc/mdns-relay.yaml
+sudo cp deploy/mdns-relay.yaml.example /etc/mdns-relay.yaml
 sudo systemctl daemon-reload   # re-read unit files after copying/editing them
 sudo systemctl enable --now mdns-relay
 ```
