@@ -55,11 +55,16 @@ test:
 	go build ./...
 	go test ./...
 
-# Run linters: go vet and staticcheck (if available).
+# Run linters: go vet always; staticcheck when installed.
+# A staticcheck that runs and finds issues fails the target; a missing
+# staticcheck only prints a skip notice.
 lint:
 	go vet ./...
-	@command -v staticcheck >/dev/null 2>&1 && staticcheck ./... || \
-		echo "staticcheck not found or not executable — skipping. Install with: go install honnef.co/go/tools/cmd/staticcheck@latest"
+	@if command -v staticcheck >/dev/null 2>&1; then \
+		staticcheck ./...; \
+	else \
+		echo "staticcheck not found — skipping. Install with: go install honnef.co/go/tools/cmd/staticcheck@latest"; \
+	fi
 
 # Remove all built binaries from dist/ (keeps .gitkeep).
 clean:

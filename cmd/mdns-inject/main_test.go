@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -72,6 +73,21 @@ func TestRun_Help(t *testing.T) {
 	})
 	if code != 0 {
 		t.Errorf("exit code: got %d, want 0", code)
+	}
+}
+
+func TestRun_VersionFlag(t *testing.T) {
+	code, stdout, _ := captureOutput(t, func() int {
+		return run([]string{"-version"})
+	})
+	if code != 0 {
+		t.Errorf("exit code: got %d, want 0", code)
+	}
+	if !strings.Contains(stdout, "mdns-inject") {
+		t.Errorf("stdout = %q, want it to contain %q", stdout, "mdns-inject")
+	}
+	if !strings.Contains(stdout, version) {
+		t.Errorf("stdout = %q, want it to contain version %q", stdout, version)
 	}
 }
 

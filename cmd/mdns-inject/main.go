@@ -8,12 +8,17 @@ import (
 	"time"
 )
 
+// version is set at build time via -ldflags "-X main.version=X.Y.Z".
+// When not set, it defaults to "dev".
+var version = "dev"
+
 // run is the testable entry point. It parses flags, builds the mDNS
 // response, and injects it on the requested interface. It returns the
 // process exit code.
 func run(args []string) int {
 	fs := flag.NewFlagSet("mdns-inject", flag.ContinueOnError)
 
+	showVersion := fs.Bool("version", false, "print version and exit")
 	iface := fs.String("iface", "", "interface to inject on (required)")
 	marker := fs.String("marker", "", "unique marker embedded in every record name (required)")
 	useIPv6 := fs.Bool("6", false, "use IPv6 (ff02::fb) instead of IPv4 (224.0.0.251)")
@@ -36,6 +41,11 @@ func run(args []string) int {
 			return 0
 		}
 		return 2
+	}
+
+	if *showVersion {
+		fmt.Printf("mdns-inject %s\n", version)
+		return 0
 	}
 
 	if *iface == "" || *marker == "" {

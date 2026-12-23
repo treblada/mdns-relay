@@ -110,6 +110,26 @@ sudo systemctl enable --now mdns-relay
 
 See [deploy/mdns-relay.service](deploy/mdns-relay.service).
 
+## Releases
+
+CI runs on every push (`.github/workflows/ci.yml`): the `lint` and `test` jobs run in parallel on every branch and tag push.
+
+To cut a release, push a semver tag:
+
+```bash
+git tag v1.2.3
+git push origin v1.2.3
+```
+
+The tag push re-runs `lint` and `test`; if both pass, the `release` job:
+
+1. Verifies the tag has the form `vX.Y.Z` (otherwise it fails).
+2. Builds all binaries with the tag name stamped in as the version (`-ldflags -X main.version=...`; check with `<binary> -version`).
+3. Generates `dist/checksums.txt` (SHA-256 over all binaries).
+4. Creates a **draft** GitHub Release with the binaries and checksums attached.
+
+Verify the draft's assets in the GitHub UI, then publish it with one click. Non-semver `v*` tags fail the release job deliberately.
+
 ## License
 
 GPL-3.0. See [LICENSE](LICENSE).

@@ -1,0 +1,71 @@
+name: CI
+
+# Runs on every push to any branch and on every tag push.
+# Tag pushes matching v* additionally trigger the release job.
+on:
+  push:
+
+# Default: read-only token. The release job elevates to contents: write.
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install staticcheck (pinned)
+        run: go install honnef.co/go/tools/cmd/staticcheck@2026.2.1
+      - name: Run linters
+        run: make lint
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run tests
+        run: make test
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - lint
+      - test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Validate semver tag
+        run: |
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Refusing to release: tag '${GITHUB_REF_NAME}' is not of the form vX.Y.Z"
+            exit 1
+          fi
+      - name: Build binaries
+        run: make build VERSION="${GITHUB_REF_NAME}"
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum mdns-relay-* mdns-inject-* > checksums.txt
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >
+          gh release create "${GITHUB_REF_NAME}"
+          dist/mdns-relay-* dist/mdns-inject-* dist/checksums.txt
+          --draft
+          --title "${GITHUB_REF_NAME}"
+          --generate-notes
