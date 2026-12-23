@@ -25,7 +25,7 @@ The removal of resource records containing IP addresses that are unreachable on 
 _Avoid_: packet sanitization, address rewriting
 
 **Query**:
-An mDNS message with the QR bit clear (QR=0). Contains questions, optionally with known-answer records. Forwarded from **Discovery interface** to **Service interface** only.
+An mDNS message with the QR bit clear (QR=0). Contains questions, optionally with known-answer records. Forwarded from **Discovery interface** to **Service interface** only, and only when `forwarding.queries` is enabled; dropped otherwise (strict one-way pipe, see ADR-0003).
 _Avoid_: request, probe
 
 **Response**:

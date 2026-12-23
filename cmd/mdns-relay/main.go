@@ -77,9 +77,17 @@ func runRelay(configPath string) int {
 		"version", version,
 		"service_interface", cfg.ServiceInterface,
 		"discovery_interface", cfg.DiscoveryInterface,
+		"forward_queries", cfg.Forwarding.Queries,
 		"filter_ipv6_link_local", cfg.Filtering.IPv6LinkLocal,
 		"filter_ipv4_link_local", cfg.Filtering.IPv4LinkLocal,
 	)
+
+	// Make the strict one-way pipe mode visible from the first log line:
+	// without this, an operator who disabled query forwarding would see
+	// unanswered discovery-side queries and suspect a broken relay.
+	if !cfg.Forwarding.Queries {
+		logger.Info("query forwarding disabled: queries from the discovery interface will be dropped (strict one-way pipe, ADR-0003)")
+	}
 
 	// Set up graceful shutdown on SIGINT/SIGTERM before binding sockets,
 	// so a signal arriving during setup still triggers clean shutdown.

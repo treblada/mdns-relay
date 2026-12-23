@@ -177,11 +177,15 @@ func packMsg(t *testing.T, msg *dns.Msg) []byte {
 	return data
 }
 
-// defaultTestConfig returns a config with both filters enabled.
+// defaultTestConfig returns a config with both filters enabled and
+// query forwarding enabled.
 func defaultTestConfig() *config.Config {
 	return &config.Config{
 		ServiceInterface:   "eth0",
 		DiscoveryInterface: "eth1",
+		Forwarding: config.ForwardingConfig{
+			Queries: true,
+		},
 		Filtering: config.FilteringConfig{
 			IPv6LinkLocal: true,
 			IPv4LinkLocal: true,
@@ -224,7 +228,7 @@ func TestProcessPacket_ServiceResponse_ForwardedToDiscovery(t *testing.T) {
 	}
 
 	data := packMsg(t, msg)
-	out, dst, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
+	out, dst, action, _ := processPacket(data, Service, defaultFilterCfg(), true, testLogger())
 
 	if action != Forward {
 		t.Errorf("action = %v, want Forward", action)
@@ -243,7 +247,7 @@ func TestProcessPacket_ServiceQuery_Dropped(t *testing.T) {
 	msg.SetQuestion("_http._tcp.local.", dns.TypePTR)
 
 	data := packMsg(t, msg)
-	_, _, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
+	_, _, action, _ := processPacket(data, Service, defaultFilterCfg(), true, testLogger())
 
 	if action != Drop {
 		t.Errorf("action = %v, want Drop for query on service side", action)
@@ -256,13 +260,55 @@ func TestProcessPacket_DiscoveryQuery_ForwardedToService(t *testing.T) {
 	msg.SetQuestion("_http._tcp.local.", dns.TypePTR)
 
 	data := packMsg(t, msg)
-	out, dst, action := processPacket(data, Discovery, defaultFilterCfg(), testLogger())
+	out, dst, action, _ := processPacket(data, Discovery, defaultFilterCfg(), true, testLogger())
 
 	if action != Forward {
 		t.Errorf("action = %v, want Forward", action)
 	}
 	if dst != Service {
 		t.Errorf("dst = %v, want Service", dst)
+	}
+	if len(out) == 0 {
+		t.Error("out is empty, want forwarded packet data")
+	}
+}
+
+// SPEC.md §4.2 + ADR-0003: Discovery side, QR=0 (Query) with
+// forwarding.queries disabled → DROP with reason query_forwarding_disabled.
+// The drop happens before filtering: strict one-way pipe.
+func TestProcessPacket_DiscoveryQuery_ForwardingDisabled_Dropped(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.SetQuestion("_http._tcp.local.", dns.TypePTR)
+
+	data := packMsg(t, msg)
+	_, _, action, reason := processPacket(data, Discovery, defaultFilterCfg(), false, testLogger())
+
+	if action != Drop {
+		t.Errorf("action = %v, want Drop for query on discovery side when forwarding.queries is false", action)
+	}
+	if reason != ReasonQueryForwardingDisabled {
+		t.Errorf("reason = %q, want %q", reason, ReasonQueryForwardingDisabled)
+	}
+}
+
+// ADR-0003: forwarding.queries only gates the Discovery → Service query
+// rule. Responses on the service side are still forwarded when the
+// toggle is off.
+func TestProcessPacket_ServiceResponse_ForwardingDisabled_StillForwarded(t *testing.T) {
+	msg := new(dns.Msg)
+	msg.Response = true
+	msg.Answer = []dns.RR{
+		makeA("myhost.local.", "192.168.1.50"),
+	}
+
+	data := packMsg(t, msg)
+	out, dst, action, _ := processPacket(data, Service, defaultFilterCfg(), false, testLogger())
+
+	if action != Forward {
+		t.Errorf("action = %v, want Forward for service response when forwarding.queries is false", action)
+	}
+	if dst != Discovery {
+		t.Errorf("dst = %v, want Discovery", dst)
 	}
 	if len(out) == 0 {
 		t.Error("out is empty, want forwarded packet data")
@@ -278,7 +324,7 @@ func TestProcessPacket_DiscoveryResponse_Dropped(t *testing.T) {
 	}
 
 	data := packMsg(t, msg)
-	_, _, action := processPacket(data, Discovery, defaultFilterCfg(), testLogger())
+	_, _, action, _ := processPacket(data, Discovery, defaultFilterCfg(), true, testLogger())
 
 	if action != Drop {
 		t.Errorf("action = %v, want Drop for response on discovery side", action)
@@ -301,7 +347,7 @@ func TestProcessPacket_ServiceResponse_AllLinkLocal_Dropped(t *testing.T) {
 	}
 
 	data := packMsg(t, msg)
-	_, _, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
+	_, _, action, _ := processPacket(data, Service, defaultFilterCfg(), true, testLogger())
 
 	if action != Drop {
 		t.Errorf("action = %v, want Drop when all addresses are link-local", action)
@@ -324,7 +370,7 @@ func TestProcessPacket_ServiceResponse_MixedAddresses_ForwardedFiltered(t *testi
 	}
 
 	data := packMsg(t, msg)
-	out, dst, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
+	out, dst, action, _ := processPacket(data, Service, defaultFilterCfg(), true, testLogger())
 
 	if action != Forward {
 		t.Fatalf("action = %v, want Forward", action)
@@ -356,7 +402,7 @@ func TestProcessPacket_DiscoveryQuery_KnownAnswerFiltered(t *testing.T) {
 	}
 
 	data := packMsg(t, msg)
-	out, dst, action := processPacket(data, Discovery, defaultFilterCfg(), testLogger())
+	out, dst, action, _ := processPacket(data, Discovery, defaultFilterCfg(), true, testLogger())
 
 	if action != Forward {
 		t.Fatalf("action = %v, want Forward", action)
@@ -380,7 +426,7 @@ func TestProcessPacket_DiscoveryQuery_KnownAnswerFiltered(t *testing.T) {
 func TestProcessPacket_MalformedPacket_Dropped(t *testing.T) {
 	data := []byte{0x00, 0x01, 0x02, 0x03, 0xFF, 0xFE, 0xFD, 0xFC}
 
-	_, _, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
+	_, _, action, _ := processPacket(data, Service, defaultFilterCfg(), true, testLogger())
 
 	if action != Drop {
 		t.Errorf("action = %v, want Drop for malformed packet", action)
@@ -389,7 +435,7 @@ func TestProcessPacket_MalformedPacket_Dropped(t *testing.T) {
 
 // SPEC.md §7.3: Empty packet is dropped.
 func TestProcessPacket_EmptyPacket_Dropped(t *testing.T) {
-	_, _, action := processPacket([]byte{}, Service, defaultFilterCfg(), testLogger())
+	_, _, action, _ := processPacket([]byte{}, Service, defaultFilterCfg(), true, testLogger())
 
 	if action != Drop {
 		t.Errorf("action = %v, want Drop for empty packet", action)
@@ -409,7 +455,7 @@ func TestProcessPacket_CombinedQueryResponse_ServiceForwarded(t *testing.T) {
 	}
 
 	data := packMsg(t, msg)
-	_, dst, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
+	_, dst, action, _ := processPacket(data, Service, defaultFilterCfg(), true, testLogger())
 
 	if action != Forward {
 		t.Errorf("action = %v, want Forward (QR=1 takes precedence)", action)
@@ -432,7 +478,7 @@ func TestProcessPacket_CombinedQueryResponse_DiscoveryDropped(t *testing.T) {
 	}
 
 	data := packMsg(t, msg)
-	_, _, action := processPacket(data, Discovery, defaultFilterCfg(), testLogger())
+	_, _, action, _ := processPacket(data, Discovery, defaultFilterCfg(), true, testLogger())
 
 	if action != Drop {
 		t.Errorf("action = %v, want Drop (QR=1 on discovery)", action)
@@ -522,6 +568,68 @@ func TestRun_ForwardsDiscoveryQueryToService(t *testing.T) {
 
 	if len(svcV4.writtenBytes()) == 0 {
 		t.Error("expected query to be written to service IPv4 socket")
+	}
+}
+
+// Run should drop queries from discovery to service when
+// forwarding.queries is disabled (strict one-way pipe, ADR-0003).
+func TestRun_DropsDiscoveryQueryWhenForwardingDisabled(t *testing.T) {
+	svcV4 := newMockPacketConn()
+	svcV6 := newMockPacketConn()
+	discV4 := newMockPacketConn()
+	discV6 := newMockPacketConn()
+
+	cfg := defaultTestConfig()
+	cfg.Forwarding.Queries = false
+	f := newWithConns(cfg, svcV4, svcV6, discV4, discV6, testLogger())
+
+	msg := new(dns.Msg)
+	msg.SetQuestion("_http._tcp.local.", dns.TypePTR)
+	data := packMsg(t, msg)
+
+	discV4.feed(data)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	go f.Run(ctx)
+	time.Sleep(100 * time.Millisecond)
+
+	if len(svcV4.writtenBytes()) > 0 || len(svcV6.writtenBytes()) > 0 {
+		t.Error("query on discovery side should be dropped when forwarding.queries is false")
+	}
+}
+
+// Run should still forward service responses to discovery when
+// forwarding.queries is disabled — the toggle gates only the
+// Discovery → Service query rule (ADR-0003).
+func TestRun_ForwardsServiceResponseWhenForwardingDisabled(t *testing.T) {
+	svcV4 := newMockPacketConn()
+	svcV6 := newMockPacketConn()
+	discV4 := newMockPacketConn()
+	discV6 := newMockPacketConn()
+
+	cfg := defaultTestConfig()
+	cfg.Forwarding.Queries = false
+	f := newWithConns(cfg, svcV4, svcV6, discV4, discV6, testLogger())
+
+	msg := new(dns.Msg)
+	msg.Response = true
+	msg.Answer = []dns.RR{
+		makeA("myhost.local.", "192.168.1.50"),
+	}
+	data := packMsg(t, msg)
+
+	svcV4.feed(data)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	go f.Run(ctx)
+	time.Sleep(100 * time.Millisecond)
+
+	if len(discV4.writtenBytes()) == 0 {
+		t.Error("expected service response to be forwarded to discovery even when forwarding.queries is false")
 	}
 }
 
@@ -731,7 +839,7 @@ func TestProcessPacket_TooManyRecords_Dropped(t *testing.T) {
 		t.Fatalf("Pack() error = %v", err)
 	}
 
-	_, _, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
+	_, _, action, _ := processPacket(data, Service, defaultFilterCfg(), true, testLogger())
 	if action != Drop {
 		t.Errorf("action = %v, want Drop for packet with %d records (max %d)", action, maxRecordsPerPacket+1, maxRecordsPerPacket)
 	}
@@ -749,7 +857,7 @@ func TestProcessPacket_MaxRecords_Accepted(t *testing.T) {
 		t.Fatalf("Pack() error = %v", err)
 	}
 
-	_, _, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
+	_, _, action, _ := processPacket(data, Service, defaultFilterCfg(), true, testLogger())
 	if action != Forward {
 		t.Errorf("action = %v, want Forward for packet with exactly %d records", action, maxRecordsPerPacket)
 	}
@@ -783,25 +891,25 @@ func TestProcessPacket_UsesClassifier(t *testing.T) {
 	logger := testLogger()
 
 	// Query on service → drop
-	_, _, action := processPacket(queryData, Service, fc, logger)
+	_, _, action, _ := processPacket(queryData, Service, fc, true, logger)
 	if action != Drop {
 		t.Error("query on service should be dropped")
 	}
 
 	// Response on service → forward
-	_, _, action = processPacket(respData, Service, fc, logger)
+	_, _, action, _ = processPacket(respData, Service, fc, true, logger)
 	if action != Forward {
 		t.Error("response on service should be forwarded")
 	}
 
 	// Query on discovery → forward
-	_, _, action = processPacket(queryData, Discovery, fc, logger)
+	_, _, action, _ = processPacket(queryData, Discovery, fc, true, logger)
 	if action != Forward {
 		t.Error("query on discovery should be forwarded")
 	}
 
 	// Response on discovery → drop
-	_, _, action = processPacket(respData, Discovery, fc, logger)
+	_, _, action, _ = processPacket(respData, Discovery, fc, true, logger)
 	if action != Drop {
 		t.Error("response on discovery should be dropped")
 	}
@@ -817,7 +925,7 @@ func TestProcessPacket_UsesFilter(t *testing.T) {
 	data := packMsg(t, msg)
 
 	// With filters enabled, this should be dropped (all addresses filtered)
-	_, _, action := processPacket(data, Service, defaultFilterCfg(), testLogger())
+	_, _, action, _ := processPacket(data, Service, defaultFilterCfg(), true, testLogger())
 	if action != Drop {
 		t.Error("packet with only link-local addresses should be dropped by filter")
 	}
@@ -827,7 +935,7 @@ func TestProcessPacket_UsesFilter(t *testing.T) {
 	cfg.Filtering.IPv4LinkLocal = false
 	cfg.Filtering.IPv6LinkLocal = false
 	fc := filterConfigFromConfig(cfg)
-	_, _, action = processPacket(data, Service, fc, testLogger())
+	_, _, action, _ = processPacket(data, Service, fc, true, testLogger())
 	if action != Forward {
 		t.Error("packet should be forwarded when filters are disabled")
 	}
@@ -854,7 +962,7 @@ func TestProcessPacket_FilterConfigMapping(t *testing.T) {
 	}
 	data := packMsg(t, msg)
 
-	_, _, action := processPacket(data, Service, fc, logger)
+	_, _, action, _ := processPacket(data, Service, fc, true, logger)
 	if action != Forward {
 		t.Error("IPv6 link-local should survive when IPv6LinkLocal filter is disabled")
 	}
@@ -867,7 +975,7 @@ func TestProcessPacket_FilterConfigMapping(t *testing.T) {
 	}
 	data2 := packMsg(t, msg2)
 
-	_, _, action = processPacket(data2, Service, fc, logger)
+	_, _, action, _ = processPacket(data2, Service, fc, true, logger)
 	if action != Drop {
 		t.Error("IPv4 link-local should be dropped when IPv4LinkLocal filter is enabled")
 	}

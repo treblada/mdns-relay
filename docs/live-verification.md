@@ -31,8 +31,10 @@ Per SPEC.md §4.2, the packet flow rules are:
 This procedure verifies the drop rule: **responses (advertisements) that
 originate on the discovery interface must never appear on the service
 interface.** Queries from the discovery interface *are* forwarded to the
-service interface. Their presence on the service interface is correct
-behavior, not a leak.
+service interface when `forwarding.queries` is `true` (the default).
+Their presence on the service interface is then correct behavior, not a
+leak. With `forwarding.queries: false` they are dropped as well (strict
+one-way pipe, see ADR-0003).
 
 ## 2. Why a Marker Injection Test
 
@@ -199,7 +201,9 @@ sudo tcpdump -vv -n -e -i "$SVC" 'udp port 5353 and (udp[10] & 0x80 != 0)'
 - Expected: responses with source MACs of service-segment hosts.
 - Leak signature: responses with the relay host's own MAC on `$SVC`.
   Caveat: the relay host's local avahi-daemon shares that MAC.
-- Forwarded queries (QR=0) with the relay's MAC are correct behavior.
+- Forwarded queries (QR=0) with the relay's MAC are correct behavior
+  when `forwarding.queries` is `true` (the default); with `false` no
+  forwarded queries appear on `$SVC`.
 
 ## 8. Pass Criteria
 

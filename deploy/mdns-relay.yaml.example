@@ -8,6 +8,18 @@ service_interface: eth0
 # Queries received here are filtered and forwarded to the service interface.
 discovery_interface: eth1
 
+forwarding:
+  # Forward queries (QR=0) received on the discovery interface to the
+  # service interface, so discovery-side clients can actively query
+  # service-side hosts.
+  #
+  # Set to false for a strict one-way pipe: no packet received on the
+  # discovery interface is ever written to the service network. Responses
+  # still flow service → discovery, but discovery-side clients then only
+  # see passive advertisements — their active queries go unanswered.
+  # See docs/adr/0003-optional-one-way-pipe-mode.md.
+  queries: true
+
 filtering:
   # Strip IPv6 link-local addresses (fe80::/10) from AAAA records.
   # These are only valid on the local link and unreachable on the other network.

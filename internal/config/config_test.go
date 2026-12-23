@@ -37,6 +37,8 @@ func TestLoad_ValidConfig(t *testing.T) {
 	path := writeTempConfig(t, `
 service_interface: eth0
 discovery_interface: eth1
+forwarding:
+  queries: false
 filtering:
   ipv6_link_local: false
   ipv4_link_local: true
@@ -55,6 +57,9 @@ logging:
 	}
 	if c.DiscoveryInterface != "eth1" {
 		t.Errorf("DiscoveryInterface = %q, want %q", c.DiscoveryInterface, "eth1")
+	}
+	if c.Forwarding.Queries != false {
+		t.Errorf("Forwarding.Queries = %v, want false", c.Forwarding.Queries)
 	}
 	if c.Filtering.IPv6LinkLocal != false {
 		t.Errorf("Filtering.IPv6LinkLocal = %v, want false", c.Filtering.IPv6LinkLocal)
@@ -87,6 +92,9 @@ discovery_interface: eth1
 	if c.Filtering.IPv4LinkLocal != true {
 		t.Errorf("Filtering.IPv4LinkLocal = %v, want true (default)", c.Filtering.IPv4LinkLocal)
 	}
+	if c.Forwarding.Queries != true {
+		t.Errorf("Forwarding.Queries = %v, want true (default)", c.Forwarding.Queries)
+	}
 	if c.Logging.Level != "info" {
 		t.Errorf("Logging.Level = %q, want %q (default)", c.Logging.Level, "info")
 	}
@@ -99,6 +107,8 @@ func TestLoad_PartialDefaults(t *testing.T) {
 	path := writeTempConfig(t, `
 service_interface: eth0
 discovery_interface: eth1
+forwarding:
+  queries: false
 filtering:
   ipv6_link_local: false
 logging:
@@ -114,6 +124,9 @@ logging:
 	if c.Filtering.IPv6LinkLocal != false {
 		t.Errorf("Filtering.IPv6LinkLocal = %v, want false (explicit)", c.Filtering.IPv6LinkLocal)
 	}
+	if c.Forwarding.Queries != false {
+		t.Errorf("Forwarding.Queries = %v, want false (explicit)", c.Forwarding.Queries)
+	}
 	if c.Logging.Level != "warn" {
 		t.Errorf("Logging.Level = %q, want %q (explicit)", c.Logging.Level, "warn")
 	}
@@ -124,6 +137,37 @@ logging:
 	}
 	if c.Logging.LogPackets != false {
 		t.Errorf("Logging.LogPackets = %v, want false (default)", c.Logging.LogPackets)
+	}
+}
+
+func TestLoad_ForwardingQueriesDefaultAndExplicit(t *testing.T) {
+	// Absent forwarding section: query forwarding defaults to enabled so
+	// configs that predate the section keep their behavior.
+	path := writeTempConfig(t, `
+service_interface: eth0
+discovery_interface: eth1
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if c.Forwarding.Queries != true {
+		t.Errorf("Forwarding.Queries = %v, want true (default)", c.Forwarding.Queries)
+	}
+
+	// Explicitly disabled: strict one-way pipe.
+	path = writeTempConfig(t, `
+service_interface: eth0
+discovery_interface: eth1
+forwarding:
+  queries: false
+`)
+	c, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if c.Forwarding.Queries != false {
+		t.Errorf("Forwarding.Queries = %v, want false (explicit)", c.Forwarding.Queries)
 	}
 }
 

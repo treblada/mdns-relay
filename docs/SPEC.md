@@ -63,14 +63,20 @@ Service interface (eth0)          Discovery interface (eth1)
 | Interface | QR=0 (Query) | QR=1 (Response) |
 |-----------|-------------|-----------------|
 | Service   | **Drop**    | Filter → forward to Discovery |
-| Discovery | Filter → forward to Service | **Drop** |
+| Discovery | Filter → forward to Service * | **Drop** |
+
+\* The Discovery → Service query rule applies only when
+`forwarding.queries` is `true` (the default). When `forwarding.queries`
+is `false`, discovery-side queries are dropped before filtering and the
+relay acts as a strict one-way pipe: no packet received on the discovery
+interface is ever written to the service network. See ADR-0003.
 
 ### 4.3 Loop Prevention
 
 Loop prevention is **inherent** in the one-way service visibility model:
 
 - Responses only flow Service → Discovery. On the Discovery interface, responses (QR=1) are dropped. A forwarded response never meets a forward rule on the Discovery interface.
-- Queries only flow Discovery → Service. On the Service interface, queries (QR=0) are dropped. A forwarded query never meets a forward rule on the Service interface.
+- Queries only flow Discovery → Service (when `forwarding.queries` is `true`; otherwise they are dropped). On the Service interface, queries (QR=0) are dropped. A forwarded query never meets a forward rule on the Service interface.
 
 No packet tracking, TTL decrementing, or deduplication is needed.
 
@@ -244,6 +250,11 @@ YAML file, default path `/etc/mdns-relay.yaml`. Path can be overridden via `-con
 service_interface: string   # required: interface where services originate
 discovery_interface: string # required: interface where services become visible
 
+forwarding:
+  queries: bool             # default: true — forward discovery-side queries
+                            # to the service interface; false = strict
+                            # one-way pipe (ADR-0003)
+
 filtering:
   ipv6_link_local: bool     # default: true — strip fe80::/10 from AAAA records
   ipv4_link_local: bool     # default: true — strip 169.254.0.0/16 from A records
@@ -266,7 +277,7 @@ Invalid configuration causes the tool to exit with an error message at startup.
 
 ### 9.1 Known-Answer Suppression in Queries
 
-Queries forwarded from Discovery to Service may contain known-answer records (Answer section with QR=0). These are filtered using the same rules as all other sections. If a known-answer AAAA record contains a link-local address, it is removed. The worst-case effect is that a Service-side responder re-sends a record the querier already knows — a minor inefficiency, not a correctness issue.
+Queries forwarded from Discovery to Service (when `forwarding.queries` is `true`) may contain known-answer records (Answer section with QR=0). These are filtered using the same rules as all other sections. If a known-answer AAAA record contains a link-local address, it is removed. The worst-case effect is that a Service-side responder re-sends a record the querier already knows — a minor inefficiency, not a correctness issue.
 
 ### 9.2 Goodbye Packets
 

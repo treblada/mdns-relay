@@ -39,6 +39,23 @@ const (
 	Forward
 )
 
+// DropReason identifies why a packet was dropped. It is empty for
+// forwarded packets. Logged as the "reason" field of "packet dropped"
+// entries when logging.log_packets is enabled, so operators can
+// distinguish a config-induced drop from a filter-induced drop.
+type DropReason string
+
+const (
+	ReasonEmpty                   DropReason = "empty"
+	ReasonMalformed               DropReason = "malformed"
+	ReasonTooManyRecords          DropReason = "too_many_records"
+	ReasonInvalidSide             DropReason = "invalid_side"
+	ReasonUnexpectedType          DropReason = "unexpected_type"
+	ReasonQueryForwardingDisabled DropReason = "query_forwarding_disabled"
+	ReasonAllRecordsFiltered      DropReason = "all_records_filtered"
+	ReasonSerializeFailed         DropReason = "serialize_failed"
+)
+
 // packetConn abstracts a UDP socket for sending and receiving mDNS packets.
 // It exists as an interface so tests can substitute mock connections.
 type packetConn interface {
@@ -147,19 +164,24 @@ const maxRecordsPerPacket = 256
 // rules per SPEC.md §4.2, and filters addresses per SPEC.md §5.
 //
 // It returns the serialized output packet (nil if dropped), the destination
-// side (only meaningful when action is Forward), and the action to take.
+// side (only meaningful when action is Forward), the action to take, and
+// the drop reason (only meaningful when action is Drop).
 //
 // Malformed packets are dropped per SPEC.md §7.3.
-func processPacket(data []byte, srcSide Side, filterCfg filter.Config, logger *slog.Logger) (out []byte, dst Side, action Action) {
+//
+// forwardQueries is the forwarding.queries config value: when false,
+// queries received on the discovery side are dropped before filtering,
+// making the relay a strict one-way pipe (ADR-0003).
+func processPacket(data []byte, srcSide Side, filterCfg filter.Config, forwardQueries bool, logger *slog.Logger) (out []byte, dst Side, action Action, reason DropReason) {
 	if len(data) == 0 {
-		return nil, 0, Drop
+		return nil, 0, Drop, ReasonEmpty
 	}
 
 	msg := new(dns.Msg)
 	if err := msg.Unpack(data); err != nil {
 		// Malformed packet — drop and log at debug level per SPEC.md §7.3
 		logger.Debug("malformed packet dropped", "side", srcSide, "error", err)
-		return nil, 0, Drop
+		return nil, 0, Drop, ReasonMalformed
 	}
 
 	// Reject packets with an excessive number of records to prevent
@@ -168,7 +190,7 @@ func processPacket(data []byte, srcSide Side, filterCfg filter.Config, logger *s
 	if totalRecords > maxRecordsPerPacket {
 		logger.Debug("packet with too many records dropped",
 			"side", srcSide, "records", totalRecords, "max", maxRecordsPerPacket)
-		return nil, 0, Drop
+		return nil, 0, Drop, ReasonTooManyRecords
 	}
 
 	pktType := classifier.Classify(msg)
@@ -180,35 +202,42 @@ func processPacket(data []byte, srcSide Side, filterCfg filter.Config, logger *s
 	// | Service   | Drop                    | Filter → forward to Disc  |
 	// | Discovery | Filter → forward to Svc | Drop                      |
 	//
+	// The Discovery → Service query rule applies only when
+	// forwarding.queries is enabled; otherwise discovery-side queries
+	// are dropped (strict one-way pipe, ADR-0003).
+	//
 	switch srcSide {
 	case Service:
 		if pktType != classifier.Response {
-			return nil, 0, Drop
+			return nil, 0, Drop, ReasonUnexpectedType
 		}
 		dst = Discovery
 	case Discovery:
 		if pktType != classifier.Query {
-			return nil, 0, Drop
+			return nil, 0, Drop, ReasonUnexpectedType
+		}
+		if !forwardQueries {
+			return nil, 0, Drop, ReasonQueryForwardingDisabled
 		}
 		dst = Service
 	default:
-		return nil, 0, Drop
+		return nil, 0, Drop, ReasonInvalidSide
 	}
 
 	// Apply address filtering per SPEC.md §5.
 	filtered, shouldDrop := filter.Filter(msg, filterCfg)
 	if shouldDrop {
 		// All records filtered out — drop per SPEC.md §7.4
-		return nil, 0, Drop
+		return nil, 0, Drop, ReasonAllRecordsFiltered
 	}
 
 	out, err := filtered.Pack()
 	if err != nil {
 		logger.Debug("packet serialization failed", "side", srcSide, "error", err)
-		return nil, 0, Drop
+		return nil, 0, Drop, ReasonSerializeFailed
 	}
 
-	return out, dst, Forward
+	return out, dst, Forward, ""
 }
 
 // multicastAddr returns the destination address for sending forwarded packets.
@@ -330,10 +359,10 @@ func (f *Forwarder) readLoop(ctx context.Context, r readerConfig) {
 			}
 		}
 
-		out, dst, action := processPacket(buf[:n], r.srcSide, f.filterCfg, f.logger)
+		out, dst, action, reason := processPacket(buf[:n], r.srcSide, f.filterCfg, f.cfg.Forwarding.Queries, f.logger)
 		if action == Drop {
 			if f.cfg.Logging.LogPackets {
-				f.logger.Debug("packet dropped", "socket", r.name, "src_side", r.srcSide)
+				f.logger.Debug("packet dropped", "socket", r.name, "src_side", r.srcSide, "reason", reason)
 			}
 			continue
 		}

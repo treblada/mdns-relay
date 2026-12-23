@@ -11,10 +11,20 @@ import (
 
 // Config holds the application configuration.
 type Config struct {
-	ServiceInterface   string          `yaml:"service_interface"`
-	DiscoveryInterface string          `yaml:"discovery_interface"`
-	Filtering          FilteringConfig `yaml:"filtering"`
-	Logging            LoggingConfig   `yaml:"logging"`
+	ServiceInterface   string           `yaml:"service_interface"`
+	DiscoveryInterface string           `yaml:"discovery_interface"`
+	Forwarding         ForwardingConfig `yaml:"forwarding"`
+	Filtering          FilteringConfig  `yaml:"filtering"`
+	Logging            LoggingConfig    `yaml:"logging"`
+}
+
+// ForwardingConfig holds packet forwarding settings.
+type ForwardingConfig struct {
+	// Queries controls whether queries (QR=0) received on the discovery
+	// interface are forwarded to the service interface. When false, the
+	// relay acts as a strict one-way pipe: no packet received on the
+	// discovery interface is ever written to the service network.
+	Queries bool `yaml:"queries"`
 }
 
 // FilteringConfig holds address filtering settings.
@@ -48,10 +58,15 @@ func (l LoggingConfig) SlogLevel() slog.Level {
 // rawConfig is used for YAML unmarshaling to detect which fields were
 // explicitly set versus left at zero value, so defaults can be applied.
 type rawConfig struct {
-	ServiceInterface   *string      `yaml:"service_interface"`
-	DiscoveryInterface *string      `yaml:"discovery_interface"`
-	Filtering          rawFiltering `yaml:"filtering"`
-	Logging            rawLogging   `yaml:"logging"`
+	ServiceInterface   *string       `yaml:"service_interface"`
+	DiscoveryInterface *string       `yaml:"discovery_interface"`
+	Forwarding         rawForwarding `yaml:"forwarding"`
+	Filtering          rawFiltering  `yaml:"filtering"`
+	Logging            rawLogging    `yaml:"logging"`
+}
+
+type rawForwarding struct {
+	Queries *bool `yaml:"queries"`
 }
 
 type rawFiltering struct {
@@ -117,6 +132,13 @@ func Load(path string) (*Config, error) {
 	}
 	if raw.DiscoveryInterface != nil {
 		c.DiscoveryInterface = *raw.DiscoveryInterface
+	}
+
+	// Forwarding defaults: query forwarding enabled, preserving the
+	// behavior of configs that predate the forwarding section.
+	c.Forwarding.Queries = true
+	if raw.Forwarding.Queries != nil {
+		c.Forwarding.Queries = *raw.Forwarding.Queries
 	}
 
 	// Filtering defaults: both link-local filters default to true.

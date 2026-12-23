@@ -33,6 +33,8 @@ flowchart LR
 
 Services advertised on the **service interface** become discoverable on the **discovery interface**. Services on the discovery interface remain **invisible** on the service interface.
 
+Query forwarding (Discovery → Service) can be disabled with `forwarding.queries: false`, turning the relay into a strict one-way pipe where no discovery-side packet reaches the service network — see [ADR-0003](docs/adr/0003-optional-one-way-pipe-mode.md).
+
 ### Address filtering
 
 mDNS packets carry IP addresses in their payload (A and AAAA records). Some of these addresses are only valid on the local link and would be unreachable on the other network:
@@ -59,6 +61,7 @@ See [ADR-0002](docs/adr/0002-one-way-service-visibility.md) for the full rationa
 - **[GLOSSARY.md](GLOSSARY.md)** — Domain vocabulary
 - **[ADR-0001](docs/adr/0001-modifying-forwarder.md)** — Why a modifying forwarder, not a full proxy
 - **[ADR-0002](docs/adr/0002-one-way-service-visibility.md)** — Why one-way service visibility
+- **[ADR-0003](docs/adr/0003-optional-one-way-pipe-mode.md)** — Optional strict one-way pipe mode (`forwarding.queries`)
 - **[Live verification](docs/live-verification.md)** — Test procedure for a live system, using the `mdns-inject` tool (`cmd/mdns-inject`)
 
 ## Configuration
@@ -66,6 +69,10 @@ See [ADR-0002](docs/adr/0002-one-way-service-visibility.md) for the full rationa
 ```yaml
 service_interface: eth0       # where services originate
 discovery_interface: eth1     # where services become visible
+
+forwarding:
+  queries: true               # forward discovery-side queries to the service
+                              # interface; false = strict one-way pipe (ADR-0003)
 
 filtering:
   ipv6_link_local: true       # strip fe80::/10 from AAAA records
