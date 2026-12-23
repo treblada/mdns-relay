@@ -21,6 +21,7 @@ import (
 type mockPacketConn struct {
 	mu       sync.Mutex
 	readCh   chan readResult
+	done     chan struct{}
 	written  [][]byte
 	writeTo  []net.Addr
 	closed   bool
@@ -37,9 +38,12 @@ type readResult struct {
 func newMockPacketConn() *mockPacketConn {
 	return &mockPacketConn{
 		readCh: make(chan readResult, 16),
+		done:   make(chan struct{}),
 	}
 }
 
+// ReadFrom blocks until a packet is fed or the conn is closed, mirroring a
+// real netpoller-backed UDP socket.
 func (m *mockPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	m.mu.Lock()
 	readErr, closed := m.readErr, m.closed
@@ -57,11 +61,8 @@ func (m *mockPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		n := copy(p, r.data)
 		return n, r.addr, nil
-	default:
-		// Block briefly to simulate real socket behavior.
-		// Return a temporary error so the read loop retries.
-		time.Sleep(1 * time.Millisecond)
-		return 0, nil, &net.OpError{Op: "read", Err: errWouldBlock}
+	case <-m.done:
+		return 0, nil, net.ErrClosed
 	}
 }
 
@@ -84,7 +85,10 @@ func (m *mockPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 func (m *mockPacketConn) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.closed = true
+	if !m.closed {
+		m.closed = true
+		close(m.done)
+	}
 	return nil
 }
 
@@ -119,15 +123,6 @@ func (m *mockPacketConn) feedWithPort(data []byte, port int) {
 		addr: &net.UDPAddr{IP: net.ParseIP("192.168.1.1"), Port: port},
 	}
 }
-
-// errWouldBlock is returned by mock when no data is available.
-type wouldBlockError struct{}
-
-func (e *wouldBlockError) Error() string   { return "would block" }
-func (e *wouldBlockError) Timeout() bool   { return false }
-func (e *wouldBlockError) Temporary() bool { return true }
-
-var errWouldBlock = &wouldBlockError{}
 
 // --- Test fixture builders ---
 

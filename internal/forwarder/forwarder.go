@@ -323,14 +323,8 @@ func (f *Forwarder) readLoop(ctx context.Context, r readerConfig) {
 			default:
 			}
 
-			// Temporary error (e.g. would-block from mock) — retry immediately.
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Temporary() {
-				continue
-			}
-
-			// Persistent error (e.g. interface down) — log with backoff
-			// per SPEC.md §9.5, then continue running.
+			// All other errors (e.g. interface down) are treated as persistent:
+			// log with backoff per SPEC.md §9.5, then continue running.
 			consecutiveErrors++
 			f.logger.Error("read error", "socket", r.name, "error", err, "consecutive", consecutiveErrors)
 			if consecutiveErrors >= maxConsecutiveErrors {
