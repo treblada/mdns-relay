@@ -60,12 +60,24 @@ jobs:
         run: |
           cd dist
           sha256sum mdns-relay-* mdns-inject-* > checksums.txt
-      - name: Create draft release
+      - name: Create or update release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: >
-          gh release create "${GITHUB_REF_NAME}"
-          dist/mdns-relay-* dist/mdns-inject-* dist/checksums.txt
-          --draft
-          --title "${GITHUB_REF_NAME}"
-          --generate-notes
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+
+          # Check if a release already exists for this tag (created via UI or otherwise).
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release for ${TAG} already exists. Uploading assets to existing release."
+            gh release upload "${TAG}" \
+              dist/mdns-relay-* dist/mdns-inject-* dist/checksums.txt \
+              --clobber
+          else
+            echo "No existing release for ${TAG}. Creating draft release."
+            gh release create "${TAG}" \
+              dist/mdns-relay-* dist/mdns-inject-* dist/checksums.txt \
+              --draft \
+              --title "${TAG}" \
+              --generate-notes
+          fi
