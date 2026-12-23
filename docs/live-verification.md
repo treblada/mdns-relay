@@ -16,6 +16,9 @@ DISC=eth1   # discovery interface: services become visible here
 Set both to your actual interface names before running any command.
 All commands below assume these variables are set in the current shell.
 
+For an automated version of this procedure that prints OK / FAILED per
+check, see section 10.
+
 ## 1. Property Under Test
 
 Per SPEC.md §4.2, the packet flow rules are:
@@ -194,7 +197,7 @@ sudo tcpdump -vv -n -e -i "$SVC" 'udp port 5353 and (udp[10] & 0x80 != 0)'
 ## 8. Pass Criteria
 
 | # | Check | Expected result |
-|---|-------|-----------------|
+| --- | ------- | ----------------- |
 | 1 | Marker on `$DISC` after injecting on `$DISC` (IPv4 + IPv6) | Visible (sanity) |
 | 2 | Marker on `$SVC` after injecting on `$DISC` (IPv4 + IPv6) | **Not visible** |
 | 3 | Relay log: `packet dropped` on `discovery-*` sockets | Present |
@@ -223,3 +226,31 @@ system-wide on the interface.
 for filter decisions: if all records were stripped, the packet is
 dropped per SPEC.md §7.4. The injector uses non-link-local addresses
 specifically to avoid this.
+
+## 10. Automated Procedure
+
+`scripts/verify-live.sh` runs the leak test and the control test
+automatically and prints OK / FAILED / SKIP for each check, with a
+short explanation when a check fails:
+
+```bash
+sudo scripts/verify-live.sh <service-iface> <discovery-iface>
+```
+
+The arguments must match the interface roles in the relay
+configuration; the script verifies this and aborts on a mismatch,
+because a wrong direction makes every result misleading.
+
+Environment overrides:
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `MDNS_INJECT` | `mdns-inject` (PATH) | Path to the injector binary |
+| `MDNS_RELAY_CONFIG` | `/etc/mdns-relay.yaml` | Path to the relay config |
+| `VERIFY_RUNID` | generated | Marker base for the run |
+
+The script keeps its packet captures in a temporary directory and
+prints the path. Exit code: 0 when all applicable checks pass, 1 when
+any check fails. SKIP means a check was not applicable (for example no
+IPv6 address on the interface, or packet logging not enabled) and does
+not affect the exit code.
