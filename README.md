@@ -59,6 +59,7 @@ See [ADR-0002](docs/adr/0002-one-way-service-visibility.md) for the full rationa
 - **[GLOSSARY.md](GLOSSARY.md)** — Domain vocabulary
 - **[ADR-0001](docs/adr/0001-modifying-forwarder.md)** — Why a modifying forwarder, not a full proxy
 - **[ADR-0002](docs/adr/0002-one-way-service-visibility.md)** — Why one-way service visibility
+- **[Live verification](docs/live-verification.md)** — Test procedure for a live system, using the `mdns-inject` tool (`cmd/mdns-inject`)
 
 ## Configuration
 
