@@ -55,6 +55,18 @@ Avahi's `enable-reflector` mirrors mDNS **bidirectionally** — both networks se
 
 See [ADR-0002](docs/adr/0002-one-way-service-visibility.md) for the full rationale.
 
+## Limitations
+
+mDNS forwarding solves **discovery only**. A service that is visible on another network is not necessarily reachable for a session.
+
+### AirPlay
+
+AirPlay mirroring streams the screen **directly from the source device to the receiver**. During session setup, the devices negotiate **dynamic (ephemeral) ports** for the data streams — not only the well-known ports (UDP 5353, TCP 7000/7100). The handshake also carries the source device's IP address, which is unreachable across NAT. Result: the receiver becomes visible, but the connection itself is rejected. AirPlay across networks requires a VPN or a shared Layer-2 network.
+
+### YouTube "Play on TV"
+
+YouTube's "Play on TV" discovers TVs via **SSDP (UDP 1900 multicast)**, which does not cross networks either, and launches playback through a **direct HTTP connection to the TV**. Both fail across networks, so the TV is not even found. The only exception is cloud pairing with a TV code (`youtube.com/pair`): the TV then fetches the stream directly from YouTube's servers, and only control commands travel between the devices.
+
 ## Documentation
 
 - **[SPEC.md](docs/SPEC.md)** — Full technical specification
